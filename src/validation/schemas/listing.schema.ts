@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { OLX_SEARCH_CONDITIONS } from '../../core/types.js';
 
 const olxPolandFilterFields = {
+  shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping on olx.pl'),
   photosOnly: z.boolean().optional().describe('Only show listings with photos on olx.pl'),
   condition: z.enum(OLX_SEARCH_CONDITIONS).optional().describe('Item condition on olx.pl'),
   sellerType: z.enum(['private', 'business']).optional().describe('Seller type on olx.pl'),
@@ -24,7 +25,7 @@ const olxPolandFilterFields = {
     .record(z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]))
     .optional()
     .describe(
-      'Category-specific olx.pl filters. Use exact keys and values from getCategoryFilters.'
+      'Category-specific olx.pl filters using exact keys and values from getCategoryFilters. Pass an array for multiple enum choices; for filter_float_* ranges pass ["min", "max"] or append :from / :to to the key.'
     ),
 };
 
@@ -43,7 +44,6 @@ export const SearchListingsArgsSchema = z
     page: z.number().min(1).default(1),
     limit: z.number().min(1).max(50).default(20),
     sortBy: z.enum(['relevance', 'date', 'price-asc', 'price-desc']).default('relevance'),
-    shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping on olx.pl'),
     ...olxPolandFilterFields,
   })
   .refine(data => !data.maxPrice || !data.minPrice || data.maxPrice >= data.minPrice, {

@@ -3,11 +3,13 @@ import { z } from 'zod';
 import {
   categoryFiltersFromState,
   fetchOlxCategoryState,
+  getCachedOlxCategoryState,
   isOlxCategoryReference,
   resolveOlxCategory,
   type CategoryFilter,
   type OlxCategory,
 } from '../../scrapers/olx/category-filters.js';
+import { DEFAULT_USER_AGENT } from '../../scrapers/olx/domain-config.js';
 import { BaseTool } from '../base/base-tool.js';
 
 const GetCategoryFiltersArgsSchema = z.object({
@@ -42,19 +44,22 @@ export class GetCategoryFiltersTool extends BaseTool<
     args: GetCategoryFiltersArgs,
     signal?: AbortSignal
   ): Promise<GetCategoryFiltersResult> {
-    const context = await request.newContext();
-    try {
-      const state = await fetchOlxCategoryState(context, signal);
-      const category = resolveOlxCategory(state, args.category);
-      if (!category) throw new Error('OLX category not found. Use its ID or full slug path.');
+    const state = await getCachedOlxCategoryState(async () => {
+      const context = await request.newContext({ userAgent: DEFAULT_USER_AGENT });
+      try {
+        return await fetchOlxCategoryState(context);
+      } finally {
+        await context.dispose();
+      }
+    }, signal);
 
-      return {
-        domain: args.domain,
-        category,
-        filters: categoryFiltersFromState(state, category.id),
-      };
-    } finally {
-      await context.dispose();
-    }
+    const category = resolveOlxCategory(state, args.category);
+    if (!category) throw new Error('OLX category not found. Use its ID or full slug path.');
+
+    return {
+      domain: args.domain,
+      category,
+      filters: categoryFiltersFromState(state, category.id),
+    };
   }
 }

@@ -126,6 +126,7 @@ export const OLX_SEARCH_CONDITIONS = ['new', 'used', 'damaged', 'refurbished'] a
 export type OlxSearchCondition = (typeof OLX_SEARCH_CONDITIONS)[number];
 
 export interface OlxPolandSearchFilters {
+  readonly shippingOnly?: boolean | undefined;
   readonly photosOnly?: boolean;
   readonly condition?: OlxSearchCondition;
   readonly sellerType?: 'private' | 'business';
@@ -146,7 +147,6 @@ export interface SearchFilters extends OlxPolandSearchFilters {
   readonly page?: number | undefined;
   readonly limit?: number | undefined;
   readonly sortBy?: 'relevance' | 'date' | 'price-asc' | 'price-desc' | undefined;
-  readonly shippingOnly?: boolean | undefined;
 }
 
 /**

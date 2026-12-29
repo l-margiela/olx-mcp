@@ -238,6 +238,7 @@ describe('SearchListingsTool', () => {
     });
 
     it.each([
+      [{ domain: 'olx.pt', shippingOnly: true }, 'Only available on olx.pl'],
       [{ domain: 'olx.pt', photosOnly: true }, 'Only available on olx.pl'],
       [{ distance: 30 }, 'distance: Requires a location'],
       [{ attributes: { filter_enum_state: 'new' } }, 'attributes: Requires a category'],

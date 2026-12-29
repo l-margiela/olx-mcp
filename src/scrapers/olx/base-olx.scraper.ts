@@ -13,7 +13,8 @@ import {
   DomainConfig,
   ListingDetailsOptions,
 } from '../../core/types.js';
-import { getDomainConfig } from './domain-config.js';
+import { DEFAULT_USER_AGENT, getDomainConfig } from './domain-config.js';
+import { lookupListingMetadata, type ListingMetadataMode } from './olx-pl-listing-metadata.js';
 import {
   extractDescriptionText,
   extractDetailPriceText,
@@ -46,8 +47,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         baseUrl: domainConfig.baseUrl,
         timeout: 30000,
         retries: 3,
-        userAgent:
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+        userAgent: DEFAULT_USER_AGENT,
         headless: true,
       },
       browser
@@ -70,6 +70,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
   }
 
   private async performSearch(filters: SearchFilters, signal?: AbortSignal): Promise<SearchResult> {
+    this.validateSearchFilters(filters);
     return await this.withPage(async page => {
       const searchUrl = await this.prepareSearchUrl(page, filters, signal);
 
@@ -112,6 +113,8 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       };
     }, signal);
   }
+
+  protected validateSearchFilters(_filters: SearchFilters): void {}
 
   protected prepareSearchUrl(
     _page: Page,
@@ -169,6 +172,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   protected readListingMetadataByUrl(
     _response: Response | null,
+    _mode: ListingMetadataMode,
     _options?: ListingDetailsOptions
   ): Promise<ReadonlyMap<string, ListingMetadataMatch>> {
     return Promise.resolve(new Map());
@@ -246,7 +250,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     );
     const [cards, metadataByUrl] = await Promise.all([
       cardResult,
-      this.readListingMetadataByUrl(response),
+      this.readListingMetadataByUrl(response, 'search'),
     ]);
 
     const listings: Listing[] = [];
@@ -266,7 +270,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
       const id = this.extractListingId(card.relativeUrl);
       parsedCard = true;
-      const match = metadataByUrl.get(`${url.origin}${url.pathname}`);
+      const match = lookupListingMetadata(metadataByUrl, url);
       const listing: Listing = {
         id,
         title: card.title,
@@ -292,6 +296,15 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       throw new NonRetryableError(
         `Found ${cards.length} listing cards on ${this.domainConfig.domain} but extracted none — ` +
           `the "${title}" or "${link}" selector is likely stale.`
+      );
+    }
+
+    // Local filters rely on prerendered metadata; returning [] when none could
+    // be read would mask broken state extraction as zero matching ads.
+    if (matches && parsedCard && metadataByUrl.size === 0) {
+      throw new NonRetryableError(
+        `Found ${cards.length} listing cards on ${this.domainConfig.domain} but could not read ` +
+          `page metadata required for local filters.`
       );
     }
 
@@ -429,7 +442,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
             ? page.$$eval(detail.images, extractGalleryImages).catch(() => [] as string[])
             : Promise.resolve([] as string[]),
           includeSellerInfo ? this.extractSellerInfo(page) : Promise.resolve(undefined),
-          this.readListingMetadataByUrl(response, options),
+          this.readListingMetadataByUrl(response, 'detail', options),
         ]);
       // Cards without an embedded ID use a cached link to reach the actual ad.
       const followsCachedLink =

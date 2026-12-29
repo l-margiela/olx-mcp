@@ -306,6 +306,139 @@ describe('OLX Poland listing metadata', () => {
     expect(result.data).not.toHaveProperty('isBusiness');
   });
 
+  it('omits empty attribute arrays and maps Odnowione to refurbished', async () => {
+    withState({
+      ad: {
+        ad: {
+          url: detailUrl,
+          itemCondition: 'Odnowione',
+          params: [
+            { key: 'empty_list', name: 'Empty', value: '', normalizedValue: [] },
+            { key: 'valid', name: 'Valid', value: 'Yes', normalizedValue: 'yes' },
+          ],
+        },
+      },
+    });
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data.condition).toBe('refurbished');
+    expect(result.data.attributes).toEqual([
+      { key: 'valid', label: 'Valid', value: 'yes', valueLabel: 'Yes' },
+    ]);
+  });
+
+  it('reads detail metadata even when the prerendered state also contains an empty listing.ads array', async () => {
+    withState({
+      listing: { listing: { ads: [] } },
+      ad: {
+        ad: {
+          url: detailUrl,
+          isBusiness: true,
+          delivery: { rock: { active: true } },
+        },
+      },
+    });
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data).toMatchObject({ isBusiness: true, hasShipping: true });
+  });
+
+  it('parses window.__PRERENDERED_STATE__ when preceded by another statement on the same line', async () => {
+    const literal = JSON.stringify(
+      JSON.stringify({ ad: { ad: { url: detailUrl, isBusiness: true } } })
+    );
+    mockPage.goto.mockResolvedValue({
+      text: vi
+        .fn()
+        .mockResolvedValue(
+          `<SCRIPT id="olx-init-config">window.__CONFIG__={};window.__PRERENDERED_STATE__=${literal};</SCRIPT>`
+        ),
+    } as unknown as Response);
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data.isBusiness).toBe(true);
+  });
+
+  it('preserves per-slot isPromoted when the same listing appears both promoted and organic', async () => {
+    const baseUrl = 'https://www.olx.pl/anuncios/iphone-13-pro-max-ID123.html';
+    mockPage.$$eval.mockResolvedValueOnce([
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Cpromoted',
+      },
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Corganic',
+      },
+    ]);
+    withState({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: baseUrl,
+              searchReason: 'promoted',
+              isPromoted: true,
+              price: { regularPrice: { value: 800, currencyCode: 'PLN' } },
+            },
+            {
+              url: baseUrl,
+              searchReason: 'organic',
+              isPromoted: false,
+            },
+          ],
+        },
+      },
+    });
+
+    const all = await scraper.scrape(search);
+    assertIsSuccess(all);
+    expect(
+      all.data.listings.map(l => ({
+        url: l.url,
+        isPromoted: l.isPromoted,
+        priceValue: l.priceValue,
+      }))
+    ).toEqual([
+      { url: `${baseUrl}?search_reason=search%7Cpromoted`, isPromoted: true, priceValue: 800 },
+      { url: `${baseUrl}?search_reason=search%7Corganic`, isPromoted: false, priceValue: 800 },
+    ]);
+
+    mockPage.$$eval.mockResolvedValueOnce([
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Cpromoted',
+      },
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Corganic',
+      },
+    ]);
+    const organicOnly = await scraper.scrape({ ...search, excludePromoted: true });
+    assertIsSuccess(organicOnly);
+    expect(organicOnly.data.listings).toHaveLength(1);
+    expect(organicOnly.data.listings[0]).toMatchObject({
+      url: `${baseUrl}?search_reason=search%7Corganic`,
+      isPromoted: false,
+      priceValue: 800,
+    });
+  });
+
   it('reads metadata when a cached card without an OLX ID redirects to its ad', async () => {
     mockPage.$$eval.mockResolvedValueOnce([
       { title: 'Promoted listing', relativeUrl: '/promoted/redirect?ad=123' },
