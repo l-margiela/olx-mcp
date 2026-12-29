@@ -9,7 +9,7 @@ import { OlxScraperFactory } from '../../scrapers/olx/scraper.factory.js';
 export class SearchListingsTool extends BaseTool<SearchListingsArgs, SearchResult> {
   readonly name = 'searchListings';
   readonly description =
-    'Search for listings on OLX domains (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua) with various filters including query, category, location, and price range';
+    'Search for listings on OLX domains (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua) by query, category, location, or price. On olx.pl, filter by shipping, photos, condition, seller type, radius, posting age, negotiability, promotion, or category attributes.';
   readonly inputSchema = SearchListingsArgsSchema;
 
   constructor(private readonly scraperFactory: OlxScraperFactory) {
@@ -23,15 +23,10 @@ export class SearchListingsTool extends BaseTool<SearchListingsArgs, SearchResul
     const scraper = this.scraperFactory.getScraper(args.domain);
 
     const filters: SearchFilters = {
-      domain: args.domain,
+      ...args,
       query: args.query,
-      category: args.category as any, // Will be properly typed when we have CategoryId conversion
-      location: args.location as any, // Will be properly typed when we have LocationId conversion
-      minPrice: args.minPrice,
-      maxPrice: args.maxPrice,
-      page: args.page,
-      limit: args.limit,
-      sortBy: args.sortBy,
+      category: args.category as SearchFilters['category'],
+      location: args.location as SearchFilters['location'],
     };
 
     const result = await scraper.scrape(filters, signal);

@@ -79,6 +79,7 @@ describe('SearchListingsTool', () => {
         page: 2,
         limit: 10,
         sortBy: 'price-asc',
+        shippingOnly: true,
       });
 
       assertIsSuccess(result);
@@ -93,6 +94,7 @@ describe('SearchListingsTool', () => {
         page: 2,
         limit: 10,
         sortBy: 'price-asc',
+        shippingOnly: true,
       };
 
       expect(mockScraper.scrape).toHaveBeenCalledWith(expectedFilters, undefined);
@@ -208,6 +210,54 @@ describe('SearchListingsTool', () => {
   });
 
   describe('Input validation', () => {
+    it('passes validated OLX Poland search filters to the scraper', async () => {
+      vi.mocked(mockScraper.scrape).mockResolvedValue(
+        createSuccessResult(createMockSearchResult())
+      );
+      const filters = {
+        domain: 'olx.pl',
+        category: '1197',
+        location: 'Warszawa',
+        photosOnly: true,
+        condition: 'used',
+        sellerType: 'private',
+        distance: 30,
+        postedWithin: 48,
+        negotiableOnly: true,
+        excludePromoted: true,
+        attributes: { filter_enum_disksize_desktops: ['1tb-and-more'] },
+        page: 1,
+        limit: 20,
+        sortBy: 'relevance',
+      } satisfies Parameters<SearchListingsTool['execute']>[0];
+
+      const result = await searchTool.execute(filters);
+
+      assertIsSuccess(result);
+      expect(mockScraper.scrape).toHaveBeenCalledWith(expect.objectContaining(filters), undefined);
+    });
+
+    it.each([
+      [{ domain: 'olx.pt', photosOnly: true }, 'Only available on olx.pl'],
+      [{ distance: 30 }, 'distance: Requires a location'],
+      [{ attributes: { filter_enum_state: 'new' } }, 'attributes: Requires a category'],
+      [{ location: 'Warszawa', distance: 0 }, 'distance'],
+      [{ postedWithin: Infinity }, 'postedWithin'],
+    ])('rejects invalid OLX Poland filters %o', async (input, message) => {
+      const result = await searchTool.execute({
+        domain: 'olx.pl',
+        query: 'desktop',
+        page: 1,
+        limit: 20,
+        sortBy: 'relevance',
+        ...input,
+      } as Parameters<SearchListingsTool['execute']>[0]);
+
+      assertIsError(result);
+      expect(result.error.message).toContain(message);
+      expect(mockScraper.scrape).not.toHaveBeenCalled();
+    });
+
     it('should reject invalid query length', async () => {
       const result = await searchTool.execute({
         query: '', // Empty string

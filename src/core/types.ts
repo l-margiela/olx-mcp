@@ -74,7 +74,34 @@ export interface DomainUrlPatterns {
   readonly pageParam: string;
 }
 
-export interface Listing {
+export interface ListingAttribute {
+  readonly key: string;
+  readonly value: string | readonly string[];
+  readonly label?: string | undefined;
+  readonly valueLabel?: string | undefined;
+}
+
+export interface ListingMetadata {
+  readonly hasShipping?: boolean | undefined;
+  readonly priceValue?: number | undefined;
+  readonly currency?: string | undefined;
+  readonly negotiable?: boolean | undefined;
+  readonly condition?: string | undefined;
+  readonly createdAt?: Date | undefined;
+  readonly refreshedAt?: Date | undefined;
+  readonly expiresAt?: Date | undefined;
+  readonly isBusiness?: boolean | undefined;
+  readonly isPromoted?: boolean | undefined;
+  readonly sellerMemberSince?: Date | undefined;
+  readonly sellerLastSeen?: Date | undefined;
+  readonly sellerPaidDelivery?: boolean | undefined;
+  /** OLX Poland's base shipping price in PLN. */
+  readonly shippingBasePrice?: number | undefined;
+  readonly photoCount?: number | undefined;
+  readonly attributes?: readonly ListingAttribute[] | undefined;
+}
+
+export interface Listing extends ListingMetadata {
   readonly id: ListingId;
   readonly title: string;
   readonly price?: string | undefined;
@@ -95,7 +122,21 @@ export interface SellerInfo {
   readonly memberSince?: Date | undefined;
 }
 
-export interface SearchFilters {
+export const OLX_SEARCH_CONDITIONS = ['new', 'used', 'damaged', 'refurbished'] as const;
+export type OlxSearchCondition = (typeof OLX_SEARCH_CONDITIONS)[number];
+
+export interface OlxPolandSearchFilters {
+  readonly photosOnly?: boolean;
+  readonly condition?: OlxSearchCondition;
+  readonly sellerType?: 'private' | 'business';
+  readonly distance?: number;
+  readonly postedWithin?: number;
+  readonly negotiableOnly?: boolean;
+  readonly excludePromoted?: boolean;
+  readonly attributes?: Record<string, string | string[]>;
+}
+
+export interface SearchFilters extends OlxPolandSearchFilters {
   readonly domain: OlxDomain;
   readonly query?: string | undefined;
   readonly category?: CategoryId | undefined;
@@ -105,6 +146,7 @@ export interface SearchFilters {
   readonly page?: number | undefined;
   readonly limit?: number | undefined;
   readonly sortBy?: 'relevance' | 'date' | 'price-asc' | 'price-desc' | undefined;
+  readonly shippingOnly?: boolean | undefined;
 }
 
 /**
