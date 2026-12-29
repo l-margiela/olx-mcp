@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   categoryFiltersFromState,
   clearOlxCategoryStateCache,
+  fetchOlxCategoryState,
+  isOlxCategoryReference,
   resolveOlxCategory,
 } from '../../scrapers/olx/category-filters.js';
 import { DEFAULT_USER_AGENT } from '../../scrapers/olx/domain-config.js';
@@ -115,6 +117,39 @@ describe('OLX category catalog', () => {
     expect(resolveOlxCategory(state, 'pozostale')).toBeUndefined();
     expect(resolveOlxCategory(state, '99999')).toBeUndefined();
     expect(resolveOlxCategory(state, 'elektronika/../praca')).toBeUndefined();
+  });
+
+  it('normalizes slash-heavy category references in linear time', () => {
+    const start = Date.now();
+    expect(isOlxCategoryReference(`a${'/'.repeat(40_000)}b`)).toBe(false);
+    expect(resolveOlxCategory(state, `///${category.path}///`)).toEqual(expectedCategory);
+    expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('retains only category and filter slices when fetching catalog state', async () => {
+    const html = stateHtml({
+      ...state,
+      listing: {
+        ...state.listing,
+        listing: { ...state.listing.listing, ads: [{ id: 1, title: 'Large ad payload' }] },
+      },
+      extraBulkData: 'should-not-be-cached',
+    });
+    const dispose = vi.fn().mockResolvedValue(undefined);
+    const requestContext = {
+      get: vi.fn().mockResolvedValue({
+        ok: () => true,
+        status: () => 200,
+        text: async () => html,
+        dispose,
+      }),
+    } as unknown as APIRequestContext;
+
+    const cached = (await fetchOlxCategoryState(requestContext)) as Record<string, unknown>;
+    expect(cached).not.toHaveProperty('extraBulkData');
+    expect((cached['listing'] as Record<string, unknown>)['listing']).toBeUndefined();
+    expect(resolveOlxCategory(cached, '1197')).toEqual(expectedCategory);
+    expect(categoryFiltersFromState(cached, '1197')).toHaveLength(2);
   });
 
   it('selects definitions and options for the requested category', () => {

@@ -39,8 +39,16 @@ interface OlxListingState {
   listing?: { listing?: { ads?: OlxAd[] } };
 }
 
+const MAX_LISTING_ATTRIBUTES = 50;
+const MAX_ATTRIBUTE_TEXT_LENGTH = 500;
+
 const readString = (value: unknown) =>
   typeof value === 'string' && value.trim() ? value : undefined;
+
+const readBoundedString = (value: unknown, maxLength = MAX_ATTRIBUTE_TEXT_LENGTH) => {
+  const str = readString(value);
+  return str !== undefined ? str.slice(0, maxLength) : undefined;
+};
 
 const readBoolean = (value: unknown) => (typeof value === 'boolean' ? value : undefined);
 
@@ -63,7 +71,8 @@ function readAttributes(params: OlxAdParam[] | undefined): ListingAttribute[] | 
   const attributes: ListingAttribute[] = [];
 
   for (const param of params) {
-    const key = readString(param?.key);
+    if (attributes.length >= MAX_LISTING_ATTRIBUTES) break;
+    const key = readBoundedString(param?.key, 100);
     if (!key) continue;
 
     const normalized = param.normalizedValue;
@@ -72,11 +81,13 @@ function readAttributes(params: OlxAdParam[] | undefined): ListingAttribute[] | 
       normalized.length > 0 &&
       normalized.every(item => readString(item))
         ? normalized
-        : readString(normalized);
+            .slice(0, MAX_LISTING_ATTRIBUTES)
+            .map(item => String(item).slice(0, MAX_ATTRIBUTE_TEXT_LENGTH))
+        : readBoundedString(normalized);
     if (value === undefined) continue;
 
-    const label = readString(param.name);
-    const valueLabel = readString(param.value);
+    const label = readBoundedString(param.name);
+    const valueLabel = readBoundedString(param.value);
     attributes.push({
       key,
       value,
@@ -256,6 +267,7 @@ export function extractListingMetadataByUrl(
       const external = new URL(ad.externalUrl);
       if (
         (external.protocol !== 'https:' && external.protocol !== 'http:') ||
+        external.origin === OLX_PL_ORIGIN ||
         external.username ||
         external.password
       ) {

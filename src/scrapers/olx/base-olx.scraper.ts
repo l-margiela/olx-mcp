@@ -34,7 +34,6 @@ export interface ListingMetadataMatch {
 
 export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, SearchResult> {
   private static readonly URL_CACHE_LIMIT = 2000;
-  private static readonly LISTING_ID_PATTERN = /ID([A-Za-z0-9]+)\.html(?=$|[?#])/;
 
   protected readonly domainConfig: DomainConfig;
   private readonly urlCache = new Map<string, ListingDetailTarget>();
@@ -267,6 +266,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         // whole page of results.
         continue;
       }
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
 
       const id = this.extractListingId(card.relativeUrl);
       parsedCard = true;
@@ -348,10 +348,33 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     };
   }
 
+  /** Extracts the OLX listing ID in linear time: .../slug-ID<id>.html */
+  private static parseListingId(rawUrl: string): string | undefined {
+    const queryIndex = rawUrl.indexOf('?');
+    const hashIndex = rawUrl.indexOf('#');
+    let pathEnd = rawUrl.length;
+    if (queryIndex !== -1 && queryIndex < pathEnd) pathEnd = queryIndex;
+    if (hashIndex !== -1 && hashIndex < pathEnd) pathEnd = hashIndex;
+
+    const path = rawUrl.slice(0, pathEnd);
+    if (!path.endsWith('.html')) return undefined;
+
+    const stemEnd = path.length - '.html'.length;
+    let cursor = stemEnd;
+    while (cursor > 0 && isAsciiAlphaNum(path.charCodeAt(cursor - 1))) {
+      cursor--;
+    }
+    const segment = path.slice(cursor, stemEnd);
+    const idIndex = segment.indexOf('ID');
+    if (idIndex === -1) return undefined;
+    const id = segment.slice(idIndex + 2);
+    return id.length > 0 ? id : undefined;
+  }
+
   /** Every domain encodes the id the same way: .../slug-ID<id>.html */
   protected extractListingId(url: string): ListingId {
-    const match = url.match(BaseOlxScraper.LISTING_ID_PATTERN);
-    if (match?.[1]) return match[1] as ListingId;
+    const id = BaseOlxScraper.parseListingId(url);
+    if (id) return id as ListingId;
 
     // No id in the href (promoted and redirect cards). Derive one from the URL
     // so it stays stable across calls and unique per listing — a clock reading
@@ -409,11 +432,13 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       }
 
       const detailUrl = new URL(page.url());
-      const resolvedId = detailUrl.pathname.match(BaseOlxScraper.LISTING_ID_PATTERN)?.[1];
+      const resolvedId = BaseOlxScraper.parseListingId(detailUrl.pathname);
       const expectedId = cachedTarget?.expectedId;
       if (
-        expectedId !== undefined &&
-        (resolvedId !== expectedId || detailUrl.origin !== this.domainConfig.baseUrl)
+        detailUrl.origin !== this.domainConfig.baseUrl ||
+        detailUrl.username !== '' ||
+        detailUrl.password !== '' ||
+        (expectedId !== undefined && resolvedId !== expectedId)
       ) {
         throw new NonRetryableError(`Could not verify the OLX listing for ID ${listingId}`);
       }
@@ -447,7 +472,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       // Cards without an embedded ID use a cached link to reach the actual ad.
       const followsCachedLink =
         cachedTarget !== undefined &&
-        !BaseOlxScraper.LISTING_ID_PATTERN.test(cachedTarget.url) &&
+        BaseOlxScraper.parseListingId(cachedTarget.url) === undefined &&
         detailUrl.origin === this.domainConfig.baseUrl;
       const metadata =
         resolvedId === (expectedId ?? listingId) || followsCachedLink
@@ -504,7 +529,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         const url = new URL(href, this.domainConfig.baseUrl);
         if (
           this.allowsListingNavigation(url) &&
-          url.pathname.match(BaseOlxScraper.LISTING_ID_PATTERN)?.[1] === listingId
+          BaseOlxScraper.parseListingId(url.pathname) === listingId
         ) {
           return url.href;
         }
@@ -528,6 +553,9 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     return name || verified ? { name, verified } : undefined;
   }
 }
+
+const isAsciiAlphaNum = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 
 /** Text of the first match, or '' when the selector matches nothing. */
 const readText = (page: Page, selector: string): Promise<string> =>

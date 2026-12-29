@@ -9,6 +9,7 @@ import {
 } from '../../../tests/mocks/playwright.mock.js';
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
+import { parseOlxState } from './olx-state.js';
 
 describe('OLX Poland listing metadata', () => {
   const search = { domain: 'olx.pl', query: 'telefon' } as const;
@@ -454,5 +455,80 @@ describe('OLX Poland listing metadata', () => {
     assertIsSuccess(result);
     expect(mockPage.goto.mock.calls.at(-1)?.[0]).toBe(card!.url);
     expect(result.data).toMatchObject({ id: card!.id, hasShipping: false });
+  });
+
+  it('rejects non-partner detail navigations that redirect off-origin', async () => {
+    mockPage.url.mockReturnValue('https://other.invalid/d/oferta/phish-IDXyz123.html');
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsError(result);
+    expect(result.error.message).toBe(`Could not verify the OLX listing for ID ${listingId}`);
+  });
+
+  it('ignores same-origin externalUrl entries and non-HTTP card hrefs', async () => {
+    const victimUrl = 'https://www.olx.pl/d/oferta/victim-CID5-IDvictim1.html';
+    const attackerUrl = 'https://www.olx.pl/d/oferta/attacker-CID5-IDattack1.html';
+    mockPage.$$eval.mockResolvedValueOnce([
+      { title: 'Victim card', relativeUrl: victimUrl },
+      { title: 'Script card', relativeUrl: 'javascript:alert(1)' },
+    ]);
+    withState({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: attackerUrl,
+              externalUrl: victimUrl,
+              isBusiness: true,
+            },
+          ],
+        },
+      },
+    });
+
+    const searchResult = await scraper.scrape(search);
+    assertIsSuccess(searchResult);
+    expect(searchResult.data.listings).toHaveLength(1);
+    expect(searchResult.data.listings[0]).not.toHaveProperty('isBusiness');
+
+    mockPage.url.mockReturnValue(victimUrl);
+    const details = await scraper.getListingDetails(searchResult.data.listings[0]!.id);
+    assertIsSuccess(details);
+    expect(mockPage.goto.mock.calls.at(-1)?.[0]).toBe(victimUrl);
+  });
+
+  it('handles malformed HTML and long ID-like hrefs linearly without catastrophic backtracking', () => {
+    const start = Date.now();
+    expect(parseOlxState('<script '.repeat(5000))).toBeUndefined();
+    expect(parseOlxState('<script id="olx-init-config">'.repeat(5000))).toBeUndefined();
+    const id = (scraper as unknown as { extractListingId(url: string): string }).extractListingId(
+      `${'IDa'.repeat(15000)}x`
+    );
+    expect(id).toMatch(/^u/);
+    expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('caps scraped attribute count and string lengths', async () => {
+    const huge = 'x'.repeat(1000);
+    withState({
+      ad: {
+        ad: {
+          url: detailUrl,
+          params: Array.from({ length: 60 }, (_, i) => ({
+            key: `attr_${i}`,
+            name: huge,
+            value: huge,
+            normalizedValue: huge,
+          })),
+        },
+      },
+    });
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data.attributes).toHaveLength(50);
+    expect(result.data.attributes?.[0]?.value).toHaveLength(500);
+    expect(result.data.attributes?.[0]?.label).toHaveLength(500);
+    expect(result.data.attributes?.[0]?.valueLabel).toHaveLength(500);
   });
 });

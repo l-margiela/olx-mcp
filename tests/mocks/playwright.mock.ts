@@ -178,9 +178,12 @@ export const setupOLXScrapingMocks = () => {
     return Promise.resolve(null);
   });
 
-  // Mock page.goto for different scenarios
-  mockPageInstance.goto.mockImplementation((_url: string) => {
-    // Mock successful navigation
+  // Track the navigated URL like Playwright so post-navigation origin checks see
+  // the real target unless a test explicitly overrides mockPage.url().
+  let currentUrl = 'https://www.olx.pt';
+  mockPageInstance.url.mockImplementation(() => currentUrl);
+  mockPageInstance.goto.mockImplementation((url: string) => {
+    currentUrl = url;
     return Promise.resolve(undefined as any);
   });
 

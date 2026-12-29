@@ -5,11 +5,14 @@ import { parseOlxState } from './olx-state.js';
 const categoryPathPattern = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 const filterKeyPattern = /^filter_(?:enum|float|bool)_[a-z0-9_]+$/;
 
-const normalizeCategoryReference = (value: string): string =>
-  value
-    .trim()
-    .toLowerCase()
-    .replace(/^\/+|\/+$/g, '');
+const normalizeCategoryReference = (value: string): string => {
+  const trimmed = value.trim().toLowerCase();
+  let start = 0;
+  let end = trimmed.length;
+  while (start < end && trimmed.charCodeAt(start) === 47) start++;
+  while (end > start && trimmed.charCodeAt(end - 1) === 47) end--;
+  return trimmed.slice(start, end);
+};
 
 export const isOlxCategoryReference = (value: string): boolean =>
   categoryPathPattern.test(normalizeCategoryReference(value));
@@ -194,10 +197,15 @@ export const fetchOlxCategoryState = async (
     // filter definitions for categories other than the one the page displays.
     const state = parseOlxState(await response.text());
     signal?.throwIfAborted();
-    if (!categoriesFromState(state) || !filtersFromState(state)) {
+    const categories = categoriesFromState(state);
+    const filters = filtersFromState(state);
+    if (!categories || !filters) {
       throw new Error('OLX category filter data is unavailable');
     }
-    return state;
+    return {
+      categories: { list: categories },
+      listing: { filters: { data: filters } },
+    };
   } finally {
     await response.dispose();
   }
