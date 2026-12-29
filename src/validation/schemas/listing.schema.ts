@@ -1,28 +1,33 @@
 import { z } from 'zod';
-import { OLX_SEARCH_CONDITIONS } from '../../core/types.js';
+import { OLX_DOMAINS, OLX_SEARCH_CONDITIONS } from '../../core/types.js';
 
 const attributeValueSchema = z.string().min(1).max(100);
 
-const olxPolandFilterFields = {
-  shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping on olx.pl'),
-  photosOnly: z.boolean().optional().describe('Only show listings with photos on olx.pl'),
-  condition: z.enum(OLX_SEARCH_CONDITIONS).optional().describe('Item condition on olx.pl'),
-  sellerType: z.enum(['private', 'business']).optional().describe('Seller type on olx.pl'),
-  distance: z.number().int().positive().optional().describe('Radius in km around a Polish city'),
+const olxFilterFields = {
+  shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping/delivery'),
+  photosOnly: z.boolean().optional().describe('Only show listings with photos'),
+  condition: z.enum(OLX_SEARCH_CONDITIONS).optional().describe('Item condition where available'),
+  sellerType: z.enum(['private', 'business']).optional().describe('Seller type'),
+  distance: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe('Radius in km around a city-level location'),
   postedWithin: z
     .number()
     .finite()
     .positive()
     .optional()
-    .describe('Maximum hours since creation. Filters the fetched olx.pl page before limit.'),
+    .describe('Maximum hours since creation. Filters the fetched page before limit.'),
   negotiableOnly: z
     .boolean()
     .optional()
-    .describe('Only negotiable prices. Filters the fetched olx.pl page before limit.'),
+    .describe('Only negotiable prices. Filters the fetched page before limit.'),
   excludePromoted: z
     .boolean()
     .optional()
-    .describe('Exclude promoted listings. Filters the fetched olx.pl page before limit.'),
+    .describe('Exclude promoted listings. Filters the fetched page before limit.'),
   attributes: z
     .record(
       z.string().min(1).max(100),
@@ -33,26 +38,22 @@ const olxPolandFilterFields = {
     })
     .optional()
     .describe(
-      'Category-specific olx.pl filters using exact keys and values from getCategoryFilters. Pass an array for multiple enum choices; for filter_float_* ranges pass ["min", "max"] or append :from / :to to the key.'
+      'Category-specific OLX filters using exact keys and values from getCategoryFilters. Pass an array for multiple enum choices; for filter_float_* ranges pass ["min", "max"] or append :from / :to to the key.'
     ),
 };
 
-const olxPolandFilterKeys = Object.keys(
-  olxPolandFilterFields
-) as (keyof typeof olxPolandFilterFields)[];
-
 export const SearchListingsArgsSchema = z
   .object({
-    domain: z.enum(['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua']),
+    domain: z.enum(OLX_DOMAINS),
     query: z.string().min(1).max(100).optional(),
-    category: z.string().max(250).optional().describe('On olx.pl, use a category ID or path'),
+    category: z.string().max(250).optional().describe('OLX category ID or path'),
     location: z.string().max(200).optional(),
     minPrice: z.number().min(0).optional(),
     maxPrice: z.number().min(0).optional(),
     page: z.number().min(1).default(1),
     limit: z.number().min(1).max(50).default(20),
     sortBy: z.enum(['relevance', 'date', 'price-asc', 'price-desc']).default('relevance'),
-    ...olxPolandFilterFields,
+    ...olxFilterFields,
   })
   .refine(data => !data.maxPrice || !data.minPrice || data.maxPrice >= data.minPrice, {
     message: 'Max price must be greater than or equal to min price',
@@ -63,13 +64,6 @@ export const SearchListingsArgsSchema = z
     path: ['query'],
   })
   .superRefine((data, ctx) => {
-    if (data.domain !== 'olx.pl') {
-      for (const key of olxPolandFilterKeys) {
-        if (data[key] !== undefined) {
-          ctx.addIssue({ code: 'custom', path: [key], message: 'Only available on olx.pl' });
-        }
-      }
-    }
     if (data.distance !== undefined && !data.location?.trim()) {
       ctx.addIssue({ code: 'custom', path: ['distance'], message: 'Requires a location' });
     }
@@ -81,7 +75,7 @@ export const SearchListingsArgsSchema = z
 export type SearchListingsArgs = z.infer<typeof SearchListingsArgsSchema>;
 
 export const GetListingDetailsArgsSchema = z.object({
-  domain: z.enum(['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua']),
+  domain: z.enum(OLX_DOMAINS),
   // Rejects path and selector metacharacters (quotes, slashes, whitespace, ?, #)
   // that have no place in an OLX id. The id is also encoded before it reaches a
   // URL and passed as data to DOM queries; this is the outer guard.
@@ -140,6 +134,7 @@ export const ListingSchema = z.object({
   sellerLastSeen: z.date().optional(),
   sellerPaidDelivery: z.boolean().optional(),
   shippingBasePrice: z.number().finite().nonnegative().optional(),
+  shippingCurrency: z.string().optional(),
   photoCount: z.number().int().nonnegative().optional(),
   attributes: z
     .array(

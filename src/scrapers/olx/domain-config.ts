@@ -90,14 +90,15 @@ const slugifyLocation = (location: string, folding: DiacriticFolding): string =>
   fold(location.toLowerCase().replace(/\s+/g, '-'), folding);
 
 /**
- * OLX addresses searches either as /<location>/q-<query>/ or, with no location,
- * as <listingPath>q-<query>/ — where listingPath is the domain's "all ads" path.
+ * OLX addresses searches either as <pathPrefix>/<location>/q-<query>/ or, with
+ * no location, as <listingPath>q-<query>/ — where listingPath is the domain's
+ * "all ads" path.
  */
 const buildSearchPath =
-  (listingPath: string, folding: DiacriticFolding = []) =>
+  (listingPath: string, folding: DiacriticFolding = [], pathPrefix = '') =>
   (location?: string, query?: string): string => {
     if (location) {
-      const base = `/${slugifyLocation(location, folding)}`;
+      const base = `${pathPrefix}/${slugifyLocation(location, folding)}`;
       return query ? `${base}/q-${slugifyQuery(query, folding)}/` : `${base}/`;
     }
     return query ? `${listingPath}q-${slugifyQuery(query, folding)}/` : listingPath;
@@ -124,8 +125,20 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     baseUrl: 'https://www.olx.pt',
     currency: 'EUR',
     language: 'pt',
+    shippingField: 'contactCourier',
+    conditionLabels: {
+      Novo: 'new',
+      Usado: 'used',
+      Renovado: 'refurbished',
+      'Para recuperar': 'damaged',
+    },
     selectors: COMMON_SELECTORS,
-    urlPatterns: { searchPath: buildSearchPath('/ads/'), ...COMMON_URL_PARAMS },
+    urlPatterns: {
+      pathPrefix: '',
+      searchPath: buildSearchPath('/ads/'),
+      detailPathPattern: /^\/(?:d\/)?anuncio\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
+      ...COMMON_URL_PARAMS,
+    },
   },
 
   'olx.pl': {
@@ -133,17 +146,41 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     baseUrl: 'https://www.olx.pl',
     currency: 'PLN',
     language: 'pl',
+    shippingField: 'deliveryRock',
+    conditionLabels: {
+      Nowe: 'new',
+      Używane: 'used',
+      Uszkodzone: 'damaged',
+      Odnowione: 'refurbished',
+    },
     selectors: COMMON_SELECTORS,
-    urlPatterns: { searchPath: buildSearchPath('/oferty/', POLISH_FOLDING), ...COMMON_URL_PARAMS },
+    urlPatterns: {
+      pathPrefix: '',
+      searchPath: buildSearchPath('/oferty/', POLISH_FOLDING),
+      detailPathPattern: /^\/(?:d\/)?oferta\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
+      ...COMMON_URL_PARAMS,
+    },
   },
 
   'olx.bg': {
     domain: 'olx.bg',
     baseUrl: 'https://www.olx.bg',
-    currency: 'BGN',
+    currency: 'EUR',
     language: 'bg',
+    shippingField: 'contactCourier',
+    conditionLabels: {
+      ново: 'new',
+      използвано: 'used',
+      реновирано: 'refurbished',
+      повредено: 'damaged',
+    },
     selectors: COMMON_SELECTORS,
-    urlPatterns: { searchPath: buildSearchPath('/ads/'), ...COMMON_URL_PARAMS },
+    urlPatterns: {
+      pathPrefix: '',
+      searchPath: buildSearchPath('/ads/'),
+      detailPathPattern: /^\/(?:d\/)?ad\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
+      ...COMMON_URL_PARAMS,
+    },
   },
 
   'olx.ro': {
@@ -151,8 +188,20 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     baseUrl: 'https://www.olx.ro',
     currency: 'RON',
     language: 'ro',
+    shippingField: 'contactCourier',
+    conditionLabels: {
+      Nou: 'new',
+      Utilizat: 'used',
+      Recondiționat: 'refurbished',
+      Deteriorat: 'damaged',
+    },
     selectors: COMMON_SELECTORS,
-    urlPatterns: { searchPath: buildSearchPath('/ads/', ROMANIAN_FOLDING), ...COMMON_URL_PARAMS },
+    urlPatterns: {
+      pathPrefix: '',
+      searchPath: buildSearchPath('/oferte/', ROMANIAN_FOLDING),
+      detailPathPattern: /^\/(?:d\/)?oferta\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
+      ...COMMON_URL_PARAMS,
+    },
   },
 
   'olx.ua': {
@@ -160,8 +209,21 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     baseUrl: 'https://www.olx.ua',
     currency: 'UAH',
     language: 'uk',
+    shippingField: 'contactCourier',
+    conditionLabels: {
+      Нове: 'new',
+      Вживане: 'used',
+      'Б/в': 'used',
+      Відновлене: 'refurbished',
+      Пошкоджене: 'damaged',
+    },
     selectors: COMMON_SELECTORS,
-    urlPatterns: { searchPath: buildSearchPath('/ads/'), ...COMMON_URL_PARAMS },
+    urlPatterns: {
+      pathPrefix: '/uk',
+      searchPath: buildSearchPath('/uk/list/', [], '/uk'),
+      detailPathPattern: /^\/(?:d\/)?(?:(?:uk|ru)\/)?obyavlenie\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
+      ...COMMON_URL_PARAMS,
+    },
   },
 };
 

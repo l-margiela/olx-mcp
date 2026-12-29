@@ -1,4 +1,4 @@
-import type { Listing, OlxPolandSearchFilters, OlxSearchCondition } from '../../core/types.js';
+import type { Listing, OlxSearchCondition, OlxSearchFilters } from '../../core/types.js';
 import { NonRetryableError } from '../base/scraper.interface.js';
 
 interface CategoryFilterDefinition {
@@ -17,7 +17,7 @@ const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 
 export function applyOlxSearchFilters(
   url: URL,
-  filters: OlxPolandSearchFilters,
+  filters: OlxSearchFilters,
   categoryFilters?: readonly CategoryFilterDefinition[]
 ): void {
   if (filters.photosOnly) url.searchParams.set('search[photos]', '1');
@@ -48,7 +48,7 @@ function resolveConditionKey(
 /** Use only filter keys and enumerated values offered by the resolved category. */
 export function applyOlxCategoryFilters(
   url: URL,
-  attributes: NonNullable<OlxPolandSearchFilters['attributes']>,
+  attributes: NonNullable<OlxSearchFilters['attributes']>,
   definitions: readonly CategoryFilterDefinition[]
 ): void {
   const filters = new Map(definitions.map(filter => [filter.key, filter]));
@@ -140,7 +140,7 @@ function setAttributeParam(params: URLSearchParams, key: string, value: string):
 type LocalFilterFields = Pick<Listing, 'createdAt' | 'negotiable' | 'isPromoted'>;
 
 export function createOlxListingPredicate(
-  { postedWithin, negotiableOnly, excludePromoted }: OlxPolandSearchFilters,
+  { postedWithin, negotiableOnly, excludePromoted }: OlxSearchFilters,
   now: number = Date.now()
 ): ((listing: LocalFilterFields) => boolean) | undefined {
   if (postedWithin === undefined && !negotiableOnly && !excludePromoted) return undefined;

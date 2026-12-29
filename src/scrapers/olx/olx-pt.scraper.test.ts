@@ -104,7 +104,6 @@ describe('OLXPTScraper', () => {
       const filters: SearchFilters = {
         domain: 'olx.pt',
         query: 'test query',
-        category: 'electronics' as any,
         location: 'lisboa' as any,
         minPrice: 50,
         maxPrice: 500,
@@ -121,7 +120,6 @@ describe('OLXPTScraper', () => {
       const url = gotoCall![0] as string;
 
       expect(url).toContain('/lisboa/q-test-query/');
-      expect(url).toContain('c=electronics');
       expect(url).toContain('search%5Bfilter_float_price%3Afrom%5D=50');
       expect(url).toContain('search%5Bfilter_float_price%3Ato%5D=500');
       expect(url).toContain('search%5Border%5D=filter_float_price%3Aasc');
