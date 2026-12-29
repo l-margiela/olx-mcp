@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     
     strategy:
       matrix:
@@ -28,7 +28,7 @@ jobs:
       run: npm ci
 
     - name: Install Playwright browsers
-      run: npx playwright install --with-deps
+      run: npx playwright install chromium --with-deps
 
     - name: Run linting
       run: npm run lint
@@ -37,7 +37,7 @@ jobs:
       run: npm run type-check
 
     - name: Run stable tests
-      run: npm run test:unit && npm run test:tools
+      run: npm run test:coverage:working
 
     - name: Run build
       run: npm run build
