@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import { OLX_SEARCH_CONDITIONS } from '../../core/types.js';
 
+const attributeValueSchema = z.string().min(1).max(100);
+
 const olxPolandFilterFields = {
+  shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping on olx.pl'),
   photosOnly: z.boolean().optional().describe('Only show listings with photos on olx.pl'),
   condition: z.enum(OLX_SEARCH_CONDITIONS).optional().describe('Item condition on olx.pl'),
   sellerType: z.enum(['private', 'business']).optional().describe('Seller type on olx.pl'),
@@ -21,10 +24,16 @@ const olxPolandFilterFields = {
     .optional()
     .describe('Exclude promoted listings. Filters the fetched olx.pl page before limit.'),
   attributes: z
-    .record(z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]))
+    .record(
+      z.string().min(1).max(100),
+      z.union([attributeValueSchema, z.array(attributeValueSchema).min(1).max(50)])
+    )
+    .refine(record => Object.keys(record).length <= 50, {
+      message: 'At most 50 attribute filters are allowed',
+    })
     .optional()
     .describe(
-      'Category-specific olx.pl filters. Use exact keys and values from getCategoryFilters.'
+      'Category-specific olx.pl filters using exact keys and values from getCategoryFilters. Pass an array for multiple enum choices; for filter_float_* ranges pass ["min", "max"] or append :from / :to to the key.'
     ),
 };
 
@@ -36,14 +45,13 @@ export const SearchListingsArgsSchema = z
   .object({
     domain: z.enum(['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua']),
     query: z.string().min(1).max(100).optional(),
-    category: z.string().optional().describe('On olx.pl, use a category ID or path'),
-    location: z.string().optional(),
+    category: z.string().max(250).optional().describe('On olx.pl, use a category ID or path'),
+    location: z.string().max(200).optional(),
     minPrice: z.number().min(0).optional(),
     maxPrice: z.number().min(0).optional(),
     page: z.number().min(1).default(1),
     limit: z.number().min(1).max(50).default(20),
     sortBy: z.enum(['relevance', 'date', 'price-asc', 'price-desc']).default('relevance'),
-    shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping on olx.pl'),
     ...olxPolandFilterFields,
   })
   .refine(data => !data.maxPrice || !data.minPrice || data.maxPrice >= data.minPrice, {

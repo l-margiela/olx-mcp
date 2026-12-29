@@ -1,5 +1,8 @@
 import { DomainConfig, DomainSelectors, OlxDomain } from '../../core/types.js';
 
+export const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36';
+
 /**
  * Every OLX country site is the same application with a different locale, so
  * the markup — and therefore every selector — is identical across domains.

@@ -12,6 +12,8 @@ const FLOAT_BOUNDARY = /^(filter_float_[a-z0-9_]+):(from|to)$/;
 const FILTER_KEY = /^filter_(?:enum|float|bool)_[a-z0-9_]+$/;
 const NUMERIC_VALUE = /^-?\d+(?:\.\d+)?$/;
 const MILLISECONDS_PER_HOUR = 60 * 60 * 1000;
+// Allow minor clock skew between the local machine and OLX's servers so brand-new listings aren't dropped.
+const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 
 export function applyOlxSearchFilters(
   url: URL,
@@ -145,11 +147,12 @@ export function createOlxListingPredicate(
 
   const cutoff =
     postedWithin === undefined ? undefined : now - postedWithin * MILLISECONDS_PER_HOUR;
+  const upperBound = now + CLOCK_SKEW_TOLERANCE_MS;
   return listing => {
     const createdAt = listing.createdAt?.getTime();
     return (
       (cutoff === undefined ||
-        (createdAt !== undefined && createdAt >= cutoff && createdAt <= now)) &&
+        (createdAt !== undefined && createdAt >= cutoff && createdAt <= upperBound)) &&
       (!negotiableOnly || listing.negotiable === true) &&
       (!excludePromoted || listing.isPromoted === false)
     );

@@ -5,8 +5,14 @@ import { parseOlxState } from './olx-state.js';
 const categoryPathPattern = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 const filterKeyPattern = /^filter_(?:enum|float|bool)_[a-z0-9_]+$/;
 
-const normalizeCategoryReference = (value: string): string =>
-  value.trim().replace(/^\//, '').replace(/\/$/, '');
+const normalizeCategoryReference = (value: string): string => {
+  const trimmed = value.trim().toLowerCase();
+  let start = 0;
+  let end = trimmed.length;
+  while (start < end && trimmed.charCodeAt(start) === 47) start++;
+  while (end > start && trimmed.charCodeAt(end - 1) === 47) end--;
+  return trimmed.slice(start, end);
+};
 
 export const isOlxCategoryReference = (value: string): boolean =>
   categoryPathPattern.test(normalizeCategoryReference(value));
@@ -108,6 +114,7 @@ export const categoryFiltersFromState = (
       if (type === 'checkbox' && key.startsWith('filter_bool_') && values.length === 0) {
         values.push({ label, value: '1' });
       }
+      if (key.startsWith('filter_bool_') && values.length === 0) continue;
 
       const filter: CategoryFilter = { key, label, type, values };
       const unit = definition?.['unit'];
@@ -131,6 +138,48 @@ export const categoryFiltersFromState = (
   return filters;
 };
 
+export const DEFAULT_CATEGORY_STATE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedCategoryState {
+  readonly state: unknown;
+  readonly expiresAt: number;
+}
+
+let cachedCategoryState: CachedCategoryState | undefined;
+let pendingCategoryState: Promise<unknown> | undefined;
+
+export const clearOlxCategoryStateCache = (): void => {
+  cachedCategoryState = undefined;
+  pendingCategoryState = undefined;
+};
+
+export const getCachedOlxCategoryState = async (
+  loadState: () => Promise<unknown>,
+  signal?: AbortSignal,
+  ttlMs = DEFAULT_CATEGORY_STATE_TTL_MS
+): Promise<unknown> => {
+  signal?.throwIfAborted();
+  if (cachedCategoryState && cachedCategoryState.expiresAt > Date.now()) {
+    return cachedCategoryState.state;
+  }
+
+  if (!pendingCategoryState) {
+    pendingCategoryState = Promise.resolve()
+      .then(loadState)
+      .then(state => {
+        cachedCategoryState = { state, expiresAt: Date.now() + ttlMs };
+        return state;
+      })
+      .finally(() => {
+        pendingCategoryState = undefined;
+      });
+  }
+
+  const state = await pendingCategoryState;
+  signal?.throwIfAborted();
+  return state;
+};
+
 export const fetchOlxCategoryState = async (
   request: APIRequestContext,
   signal?: AbortSignal
@@ -148,10 +197,15 @@ export const fetchOlxCategoryState = async (
     // filter definitions for categories other than the one the page displays.
     const state = parseOlxState(await response.text());
     signal?.throwIfAborted();
-    if (!categoriesFromState(state) || !filtersFromState(state)) {
+    const categories = categoriesFromState(state);
+    const filters = filtersFromState(state);
+    if (!categories || !filters) {
       throw new Error('OLX category filter data is unavailable');
     }
-    return state;
+    return {
+      categories: { list: categories },
+      listing: { filters: { data: filters } },
+    };
   } finally {
     await response.dispose();
   }

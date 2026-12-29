@@ -13,7 +13,8 @@ import {
   DomainConfig,
   ListingDetailsOptions,
 } from '../../core/types.js';
-import { getDomainConfig } from './domain-config.js';
+import { DEFAULT_USER_AGENT, getDomainConfig } from './domain-config.js';
+import { lookupListingMetadata, type ListingMetadataMode } from './olx-pl-listing-metadata.js';
 import {
   extractDescriptionText,
   extractDetailPriceText,
@@ -33,7 +34,6 @@ export interface ListingMetadataMatch {
 
 export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, SearchResult> {
   private static readonly URL_CACHE_LIMIT = 2000;
-  private static readonly LISTING_ID_PATTERN = /ID([A-Za-z0-9]+)\.html(?=$|[?#])/;
 
   protected readonly domainConfig: DomainConfig;
   private readonly urlCache = new Map<string, ListingDetailTarget>();
@@ -46,8 +46,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         baseUrl: domainConfig.baseUrl,
         timeout: 30000,
         retries: 3,
-        userAgent:
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+        userAgent: DEFAULT_USER_AGENT,
         headless: true,
       },
       browser
@@ -70,6 +69,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
   }
 
   private async performSearch(filters: SearchFilters, signal?: AbortSignal): Promise<SearchResult> {
+    this.validateSearchFilters(filters);
     return await this.withPage(async page => {
       const searchUrl = await this.prepareSearchUrl(page, filters, signal);
 
@@ -112,6 +112,8 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       };
     }, signal);
   }
+
+  protected validateSearchFilters(_filters: SearchFilters): void {}
 
   protected prepareSearchUrl(
     _page: Page,
@@ -169,6 +171,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   protected readListingMetadataByUrl(
     _response: Response | null,
+    _mode: ListingMetadataMode,
     _options?: ListingDetailsOptions
   ): Promise<ReadonlyMap<string, ListingMetadataMatch>> {
     return Promise.resolve(new Map());
@@ -246,7 +249,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     );
     const [cards, metadataByUrl] = await Promise.all([
       cardResult,
-      this.readListingMetadataByUrl(response),
+      this.readListingMetadataByUrl(response, 'search'),
     ]);
 
     const listings: Listing[] = [];
@@ -263,10 +266,11 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         // whole page of results.
         continue;
       }
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
 
       const id = this.extractListingId(card.relativeUrl);
       parsedCard = true;
-      const match = metadataByUrl.get(`${url.origin}${url.pathname}`);
+      const match = lookupListingMetadata(metadataByUrl, url);
       const listing: Listing = {
         id,
         title: card.title,
@@ -292,6 +296,15 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       throw new NonRetryableError(
         `Found ${cards.length} listing cards on ${this.domainConfig.domain} but extracted none — ` +
           `the "${title}" or "${link}" selector is likely stale.`
+      );
+    }
+
+    // Local filters rely on prerendered metadata; returning [] when none could
+    // be read would mask broken state extraction as zero matching ads.
+    if (matches && parsedCard && metadataByUrl.size === 0) {
+      throw new NonRetryableError(
+        `Found ${cards.length} listing cards on ${this.domainConfig.domain} but could not read ` +
+          `page metadata required for local filters.`
       );
     }
 
@@ -335,10 +348,33 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     };
   }
 
+  /** Extracts the OLX listing ID in linear time: .../slug-ID<id>.html */
+  private static parseListingId(rawUrl: string): string | undefined {
+    const queryIndex = rawUrl.indexOf('?');
+    const hashIndex = rawUrl.indexOf('#');
+    let pathEnd = rawUrl.length;
+    if (queryIndex !== -1 && queryIndex < pathEnd) pathEnd = queryIndex;
+    if (hashIndex !== -1 && hashIndex < pathEnd) pathEnd = hashIndex;
+
+    const path = rawUrl.slice(0, pathEnd);
+    if (!path.endsWith('.html')) return undefined;
+
+    const stemEnd = path.length - '.html'.length;
+    let cursor = stemEnd;
+    while (cursor > 0 && isAsciiAlphaNum(path.charCodeAt(cursor - 1))) {
+      cursor--;
+    }
+    const segment = path.slice(cursor, stemEnd);
+    const idIndex = segment.indexOf('ID');
+    if (idIndex === -1) return undefined;
+    const id = segment.slice(idIndex + 2);
+    return id.length > 0 ? id : undefined;
+  }
+
   /** Every domain encodes the id the same way: .../slug-ID<id>.html */
   protected extractListingId(url: string): ListingId {
-    const match = url.match(BaseOlxScraper.LISTING_ID_PATTERN);
-    if (match?.[1]) return match[1] as ListingId;
+    const id = BaseOlxScraper.parseListingId(url);
+    if (id) return id as ListingId;
 
     // No id in the href (promoted and redirect cards). Derive one from the URL
     // so it stays stable across calls and unique per listing — a clock reading
@@ -396,11 +432,13 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       }
 
       const detailUrl = new URL(page.url());
-      const resolvedId = detailUrl.pathname.match(BaseOlxScraper.LISTING_ID_PATTERN)?.[1];
+      const resolvedId = BaseOlxScraper.parseListingId(detailUrl.pathname);
       const expectedId = cachedTarget?.expectedId;
       if (
-        expectedId !== undefined &&
-        (resolvedId !== expectedId || detailUrl.origin !== this.domainConfig.baseUrl)
+        detailUrl.origin !== this.domainConfig.baseUrl ||
+        detailUrl.username !== '' ||
+        detailUrl.password !== '' ||
+        (expectedId !== undefined && resolvedId !== expectedId)
       ) {
         throw new NonRetryableError(`Could not verify the OLX listing for ID ${listingId}`);
       }
@@ -429,12 +467,12 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
             ? page.$$eval(detail.images, extractGalleryImages).catch(() => [] as string[])
             : Promise.resolve([] as string[]),
           includeSellerInfo ? this.extractSellerInfo(page) : Promise.resolve(undefined),
-          this.readListingMetadataByUrl(response, options),
+          this.readListingMetadataByUrl(response, 'detail', options),
         ]);
       // Cards without an embedded ID use a cached link to reach the actual ad.
       const followsCachedLink =
         cachedTarget !== undefined &&
-        !BaseOlxScraper.LISTING_ID_PATTERN.test(cachedTarget.url) &&
+        BaseOlxScraper.parseListingId(cachedTarget.url) === undefined &&
         detailUrl.origin === this.domainConfig.baseUrl;
       const metadata =
         resolvedId === (expectedId ?? listingId) || followsCachedLink
@@ -491,7 +529,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         const url = new URL(href, this.domainConfig.baseUrl);
         if (
           this.allowsListingNavigation(url) &&
-          url.pathname.match(BaseOlxScraper.LISTING_ID_PATTERN)?.[1] === listingId
+          BaseOlxScraper.parseListingId(url.pathname) === listingId
         ) {
           return url.href;
         }
@@ -515,6 +553,9 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     return name || verified ? { name, verified } : undefined;
   }
 }
+
+const isAsciiAlphaNum = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 
 /** Text of the first match, or '' when the selector matches nothing. */
 const readText = (page: Page, selector: string): Promise<string> =>

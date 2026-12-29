@@ -238,11 +238,22 @@ describe('SearchListingsTool', () => {
     });
 
     it.each([
+      [{ domain: 'olx.pt', shippingOnly: true }, 'Only available on olx.pl'],
       [{ domain: 'olx.pt', photosOnly: true }, 'Only available on olx.pl'],
       [{ distance: 30 }, 'distance: Requires a location'],
       [{ attributes: { filter_enum_state: 'new' } }, 'attributes: Requires a category'],
       [{ location: 'Warszawa', distance: 0 }, 'distance'],
       [{ postedWithin: Infinity }, 'postedWithin'],
+      [{ category: 'a'.repeat(251) }, 'category'],
+      [{ location: 'a'.repeat(201) }, 'location'],
+      [{ category: '1197', attributes: { filter_enum_state: 'a'.repeat(101) } }, 'attributes'],
+      [
+        {
+          category: '1197',
+          attributes: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, 'v'])),
+        },
+        'At most 50 attribute filters are allowed',
+      ],
     ])('rejects invalid OLX Poland filters %o', async (input, message) => {
       const result = await searchTool.execute({
         domain: 'olx.pl',
