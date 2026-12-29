@@ -7,7 +7,8 @@ export type Brand<T, K> = T & { readonly __brand: K };
 export type ListingId = Brand<string, 'ListingId'>;
 export type CategoryId = Brand<string, 'CategoryId'>;
 export type LocationId = Brand<string, 'LocationId'>;
-export type OlxDomain = 'olx.pt' | 'olx.pl' | 'olx.bg' | 'olx.ro' | 'olx.ua';
+export const OLX_DOMAINS = ['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua'] as const;
+export type OlxDomain = (typeof OLX_DOMAINS)[number];
 
 export interface MCPTool<TArgs = unknown, TResult = unknown> {
   readonly name: string;
@@ -24,11 +25,15 @@ export interface ScraperConfig {
   readonly headless?: boolean | undefined;
 }
 
+export type ShippingMetadataField = 'deliveryRock' | 'contactCourier';
+
 export interface DomainConfig {
   readonly domain: OlxDomain;
   readonly baseUrl: string;
   readonly currency: string;
   readonly language: string;
+  readonly shippingField: ShippingMetadataField;
+  readonly conditionLabels: Readonly<Record<string, OlxSearchCondition>>;
   readonly selectors: DomainSelectors;
   readonly urlPatterns: DomainUrlPatterns;
 }
@@ -64,7 +69,9 @@ export interface DomainSelectors {
 }
 
 export interface DomainUrlPatterns {
+  readonly pathPrefix: string;
   readonly searchPath: (location?: string, query?: string) => string;
+  readonly detailPathPattern: RegExp;
   readonly priceParams: {
     readonly min: string;
     readonly max: string;
@@ -95,8 +102,9 @@ export interface ListingMetadata {
   readonly sellerMemberSince?: Date | undefined;
   readonly sellerLastSeen?: Date | undefined;
   readonly sellerPaidDelivery?: boolean | undefined;
-  /** OLX Poland's base shipping price in PLN. */
+  /** OLX's base shipping price in `shippingCurrency` (before discounts). */
   readonly shippingBasePrice?: number | undefined;
+  readonly shippingCurrency?: string | undefined;
   readonly photoCount?: number | undefined;
   readonly attributes?: readonly ListingAttribute[] | undefined;
 }
@@ -125,7 +133,8 @@ export interface SellerInfo {
 export const OLX_SEARCH_CONDITIONS = ['new', 'used', 'damaged', 'refurbished'] as const;
 export type OlxSearchCondition = (typeof OLX_SEARCH_CONDITIONS)[number];
 
-export interface OlxPolandSearchFilters {
+export interface OlxSearchFilters {
+  readonly shippingOnly?: boolean | undefined;
   readonly photosOnly?: boolean;
   readonly condition?: OlxSearchCondition;
   readonly sellerType?: 'private' | 'business';
@@ -136,7 +145,7 @@ export interface OlxPolandSearchFilters {
   readonly attributes?: Record<string, string | string[]>;
 }
 
-export interface SearchFilters extends OlxPolandSearchFilters {
+export interface SearchFilters extends OlxSearchFilters {
   readonly domain: OlxDomain;
   readonly query?: string | undefined;
   readonly category?: CategoryId | undefined;
@@ -146,7 +155,6 @@ export interface SearchFilters extends OlxPolandSearchFilters {
   readonly page?: number | undefined;
   readonly limit?: number | undefined;
   readonly sortBy?: 'relevance' | 'date' | 'price-asc' | 'price-desc' | undefined;
-  readonly shippingOnly?: boolean | undefined;
 }
 
 /**

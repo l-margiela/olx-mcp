@@ -1,4 +1,4 @@
-import type { Listing, OlxPolandSearchFilters, OlxSearchCondition } from '../../core/types.js';
+import type { Listing, OlxSearchCondition, OlxSearchFilters } from '../../core/types.js';
 import { NonRetryableError } from '../base/scraper.interface.js';
 
 interface CategoryFilterDefinition {
@@ -12,10 +12,12 @@ const FLOAT_BOUNDARY = /^(filter_float_[a-z0-9_]+):(from|to)$/;
 const FILTER_KEY = /^filter_(?:enum|float|bool)_[a-z0-9_]+$/;
 const NUMERIC_VALUE = /^-?\d+(?:\.\d+)?$/;
 const MILLISECONDS_PER_HOUR = 60 * 60 * 1000;
+// Allow minor clock skew between the local machine and OLX's servers so brand-new listings aren't dropped.
+const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 
 export function applyOlxSearchFilters(
   url: URL,
-  filters: OlxPolandSearchFilters,
+  filters: OlxSearchFilters,
   categoryFilters?: readonly CategoryFilterDefinition[]
 ): void {
   if (filters.photosOnly) url.searchParams.set('search[photos]', '1');
@@ -46,7 +48,7 @@ function resolveConditionKey(
 /** Use only filter keys and enumerated values offered by the resolved category. */
 export function applyOlxCategoryFilters(
   url: URL,
-  attributes: NonNullable<OlxPolandSearchFilters['attributes']>,
+  attributes: NonNullable<OlxSearchFilters['attributes']>,
   definitions: readonly CategoryFilterDefinition[]
 ): void {
   const filters = new Map(definitions.map(filter => [filter.key, filter]));
@@ -138,18 +140,19 @@ function setAttributeParam(params: URLSearchParams, key: string, value: string):
 type LocalFilterFields = Pick<Listing, 'createdAt' | 'negotiable' | 'isPromoted'>;
 
 export function createOlxListingPredicate(
-  { postedWithin, negotiableOnly, excludePromoted }: OlxPolandSearchFilters,
+  { postedWithin, negotiableOnly, excludePromoted }: OlxSearchFilters,
   now: number = Date.now()
 ): ((listing: LocalFilterFields) => boolean) | undefined {
   if (postedWithin === undefined && !negotiableOnly && !excludePromoted) return undefined;
 
   const cutoff =
     postedWithin === undefined ? undefined : now - postedWithin * MILLISECONDS_PER_HOUR;
+  const upperBound = now + CLOCK_SKEW_TOLERANCE_MS;
   return listing => {
     const createdAt = listing.createdAt?.getTime();
     return (
       (cutoff === undefined ||
-        (createdAt !== undefined && createdAt >= cutoff && createdAt <= now)) &&
+        (createdAt !== undefined && createdAt >= cutoff && createdAt <= upperBound)) &&
       (!negotiableOnly || listing.negotiable === true) &&
       (!excludePromoted || listing.isPromoted === false)
     );

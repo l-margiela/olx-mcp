@@ -46,7 +46,6 @@ export const createMockSearchResult = (overrides: Partial<SearchResult> = {}): S
 
 export const createMockSearchFilters = (overrides: Partial<SearchFilters> = {}): SearchFilters => ({
   query: 'test query',
-  category: 'electronics' as CategoryId,
   location: 'lisboa' as LocationId,
   minPrice: 50,
   maxPrice: 500,

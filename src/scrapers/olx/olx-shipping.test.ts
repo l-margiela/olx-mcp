@@ -10,6 +10,7 @@ import {
 import { assertIsSuccess } from '../../../tests/utils/test-helpers.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
 import { OLXPTScraper } from './olx-pt.scraper.js';
+import { OlxScraperFactory } from './scraper.factory.js';
 
 describe('OLX shipping', () => {
   const search = { domain: 'olx.pl', query: 'telefon' } as const;
@@ -55,8 +56,25 @@ describe('OLX shipping', () => {
     expect(new URL(mockPage.goto.mock.calls[0]![0]).searchParams.has('courier')).toBe(false);
   });
 
-  it('keeps the shipping filter and extraction scoped to OLX Poland', async () => {
-    const responseText = withScript('');
+  it('sends the shipping filter and reads contact.courier on non-PL domains', async () => {
+    withState({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: 'https://www.olx.pt/anuncios/iphone-13-pro-max-ID123.html',
+              delivery: { rock: { active: false } },
+              contact: { courier: true },
+            },
+            {
+              url: 'https://www.olx.pt/anuncios/samsung-galaxy-s21-ID456.html',
+              delivery: { rock: { active: false } },
+              contact: { courier: false },
+            },
+          ],
+        },
+      },
+    });
     const result = await new OLXPTScraper(browser).scrape({
       domain: 'olx.pt',
       query: 'iPhone',
@@ -64,10 +82,41 @@ describe('OLX shipping', () => {
     });
 
     assertIsSuccess(result);
-    expect(new URL(mockPage.goto.mock.calls[0]![0]).searchParams.has('courier')).toBe(false);
-    expect(responseText).not.toHaveBeenCalled();
-    expect(result.data.listings[0]).not.toHaveProperty('hasShipping');
+    expect(new URL(mockPage.goto.mock.calls[0]![0]).searchParams.get('courier')).toBe('1');
+    expect(result.data.listings.map(({ id, hasShipping }) => [id, hasShipping])).toEqual([
+      ['123', true],
+      ['456', false],
+    ]);
   });
+
+  it.each(['olx.bg', 'olx.ro', 'olx.ua'] as const)(
+    'extracts contact.courier shipping flag on %s',
+    async domain => {
+      const factory = new OlxScraperFactory(browser);
+      withState({
+        listing: {
+          listing: {
+            ads: [
+              {
+                url: `https://www.${domain}/anuncios/iphone-13-pro-max-ID123.html`,
+                delivery: { rock: { active: false } },
+                contact: { courier: true },
+              },
+            ],
+          },
+        },
+      });
+      const result = await factory.getScraper(domain).scrape({
+        domain,
+        query: 'iPhone',
+        shippingOnly: true,
+      });
+
+      assertIsSuccess(result);
+      expect(new URL(mockPage.goto.mock.calls[0]![0]).searchParams.get('courier')).toBe('1');
+      expect(result.data.listings[0]?.hasShipping).toBe(true);
+    }
+  );
 
   it('matches each hydrated search card with its shipping flag from the original response', async () => {
     withState({

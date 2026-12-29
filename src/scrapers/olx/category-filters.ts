@@ -1,15 +1,30 @@
 import type { APIRequestContext } from 'playwright';
+import type { OlxDomain } from '../../core/types.js';
 import { getDomainConfig } from './domain-config.js';
 import { parseOlxState } from './olx-state.js';
 
-const categoryPathPattern = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
+// Unicode letters/digits handle live category slugs on olx.pt (e.g. ciclídeo, Caca)
+// and olx.bg (e.g. Cyrillic homoglyphs) while still rejecting traversal, query and host chars.
+const categoryPathPattern = /^[\p{L}\p{N}][\p{L}\p{N}_-]*(?:\/[\p{L}\p{N}][\p{L}\p{N}_-]*)*$/u;
 const filterKeyPattern = /^filter_(?:enum|float|bool)_[a-z0-9_]+$/;
 
-const normalizeCategoryReference = (value: string): string =>
-  value.trim().replace(/^\//, '').replace(/\/$/, '');
+const normalizeCategoryReference = (value: string): string => {
+  const trimmed = value.trim().toLowerCase();
+  let start = 0;
+  let end = trimmed.length;
+  while (start < end && trimmed.charCodeAt(start) === 47) start++;
+  while (end > start && trimmed.charCodeAt(end - 1) === 47) end--;
+  return trimmed.slice(start, end);
+};
 
 export const isOlxCategoryReference = (value: string): boolean =>
   categoryPathPattern.test(normalizeCategoryReference(value));
+
+export const encodeCategoryPath = (path: string): string =>
+  path
+    .split('/')
+    .map(segment => encodeURIComponent(segment))
+    .join('/');
 
 export interface OlxCategory {
   id: string;
@@ -66,10 +81,12 @@ export const resolveOlxCategory = (state: unknown, category: string): OlxCategor
       : [];
   });
 
-  const exact = categories.find(item => item.id === reference || item.path === reference);
+  const exact = categories.find(
+    item => item.id === reference || item.path.toLowerCase() === reference
+  );
   if (exact || reference.includes('/')) return exact;
 
-  const matches = categories.filter(item => item.path.endsWith(`/${reference}`));
+  const matches = categories.filter(item => item.path.toLowerCase().endsWith(`/${reference}`));
   return matches.length === 1 ? matches[0] : undefined;
 };
 
@@ -108,6 +125,7 @@ export const categoryFiltersFromState = (
       if (type === 'checkbox' && key.startsWith('filter_bool_') && values.length === 0) {
         values.push({ label, value: '1' });
       }
+      if (key.startsWith('filter_bool_') && values.length === 0) continue;
 
       const filter: CategoryFilter = { key, label, type, values };
       const unit = definition?.['unit'];
@@ -131,27 +149,84 @@ export const categoryFiltersFromState = (
   return filters;
 };
 
+export const DEFAULT_CATEGORY_STATE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedCategoryState {
+  readonly state: unknown;
+  readonly expiresAt: number;
+}
+
+const cachedCategoryStates = new Map<OlxDomain, CachedCategoryState>();
+const pendingCategoryStates = new Map<OlxDomain, Promise<unknown>>();
+
+export const clearOlxCategoryStateCache = (domain?: OlxDomain): void => {
+  if (domain) {
+    cachedCategoryStates.delete(domain);
+    pendingCategoryStates.delete(domain);
+    return;
+  }
+  cachedCategoryStates.clear();
+  pendingCategoryStates.clear();
+};
+
+export const getCachedOlxCategoryState = async (
+  domain: OlxDomain,
+  loadState: () => Promise<unknown>,
+  signal?: AbortSignal,
+  ttlMs = DEFAULT_CATEGORY_STATE_TTL_MS
+): Promise<unknown> => {
+  signal?.throwIfAborted();
+  const cached = cachedCategoryStates.get(domain);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.state;
+  }
+
+  let pending = pendingCategoryStates.get(domain);
+  if (!pending) {
+    pending = Promise.resolve()
+      .then(loadState)
+      .then(state => {
+        cachedCategoryStates.set(domain, { state, expiresAt: Date.now() + ttlMs });
+        return state;
+      })
+      .finally(() => {
+        pendingCategoryStates.delete(domain);
+      });
+    pendingCategoryStates.set(domain, pending);
+  }
+
+  const state = await pending;
+  signal?.throwIfAborted();
+  return state;
+};
+
 export const fetchOlxCategoryState = async (
+  domain: OlxDomain,
   request: APIRequestContext,
   signal?: AbortSignal
 ): Promise<unknown> => {
   signal?.throwIfAborted();
-  const config = getDomainConfig('olx.pl');
+  const config = getDomainConfig(domain);
   const url = new URL(config.urlPatterns.searchPath(), config.baseUrl).href;
   const response = await request.get(url, { maxRedirects: 0, timeout: 15_000 });
   try {
     signal?.throwIfAborted();
     if (!response.ok())
-      throw new Error(`Could not load OLX category filters (HTTP ${response.status()})`);
+      throw new Error(`Could not load ${domain} category filters (HTTP ${response.status()})`);
 
-    // Both maps are present on the main OLX Poland listing page, including the
+    // Both maps are present on each domain's main listing page, including the
     // filter definitions for categories other than the one the page displays.
     const state = parseOlxState(await response.text());
     signal?.throwIfAborted();
-    if (!categoriesFromState(state) || !filtersFromState(state)) {
-      throw new Error('OLX category filter data is unavailable');
+    const categories = categoriesFromState(state);
+    const filters = filtersFromState(state);
+    if (!categories || !filters) {
+      throw new Error(`OLX category filter data is unavailable for ${domain}`);
     }
-    return state;
+    return {
+      categories: { list: categories },
+      listing: { filters: { data: filters } },
+    };
   } finally {
     await response.dispose();
   }

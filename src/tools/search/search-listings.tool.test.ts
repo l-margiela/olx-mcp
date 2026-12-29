@@ -210,40 +210,56 @@ describe('SearchListingsTool', () => {
   });
 
   describe('Input validation', () => {
-    it('passes validated OLX Poland search filters to the scraper', async () => {
-      vi.mocked(mockScraper.scrape).mockResolvedValue(
-        createSuccessResult(createMockSearchResult())
-      );
-      const filters = {
-        domain: 'olx.pl',
-        category: '1197',
-        location: 'Warszawa',
-        photosOnly: true,
-        condition: 'used',
-        sellerType: 'private',
-        distance: 30,
-        postedWithin: 48,
-        negotiableOnly: true,
-        excludePromoted: true,
-        attributes: { filter_enum_disksize_desktops: ['1tb-and-more'] },
-        page: 1,
-        limit: 20,
-        sortBy: 'relevance',
-      } satisfies Parameters<SearchListingsTool['execute']>[0];
+    it.each(['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua'] as const)(
+      'passes validated search filters to the scraper on %s',
+      async domain => {
+        vi.mocked(mockScraper.scrape).mockResolvedValue(
+          createSuccessResult(createMockSearchResult())
+        );
+        const filters = {
+          domain,
+          category: '1197',
+          location: 'Warszawa',
+          shippingOnly: true,
+          photosOnly: true,
+          condition: 'used',
+          sellerType: 'private',
+          distance: 30,
+          postedWithin: 48,
+          negotiableOnly: true,
+          excludePromoted: true,
+          attributes: { filter_enum_disksize_desktops: ['1tb-and-more'] },
+          page: 1,
+          limit: 20,
+          sortBy: 'relevance',
+        } satisfies Parameters<SearchListingsTool['execute']>[0];
 
-      const result = await searchTool.execute(filters);
+        const result = await searchTool.execute(filters);
 
-      assertIsSuccess(result);
-      expect(mockScraper.scrape).toHaveBeenCalledWith(expect.objectContaining(filters), undefined);
-    });
+        assertIsSuccess(result);
+        expect(mockScraper.scrape).toHaveBeenCalledWith(
+          expect.objectContaining(filters),
+          undefined
+        );
+      }
+    );
 
     it.each([
-      [{ domain: 'olx.pt', photosOnly: true }, 'Only available on olx.pl'],
       [{ distance: 30 }, 'distance: Requires a location'],
       [{ attributes: { filter_enum_state: 'new' } }, 'attributes: Requires a category'],
       [{ location: 'Warszawa', distance: 0 }, 'distance'],
       [{ postedWithin: Infinity }, 'postedWithin'],
-    ])('rejects invalid OLX Poland filters %o', async (input, message) => {
+      [{ category: 'a'.repeat(251) }, 'category'],
+      [{ location: 'a'.repeat(201) }, 'location'],
+      [{ category: '1197', attributes: { filter_enum_state: 'a'.repeat(101) } }, 'attributes'],
+      [
+        {
+          category: '1197',
+          attributes: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, 'v'])),
+        },
+        'At most 50 attribute filters are allowed',
+      ],
+    ])('rejects invalid search filters %o', async (input, message) => {
       const result = await searchTool.execute({
         domain: 'olx.pl',
         query: 'desktop',

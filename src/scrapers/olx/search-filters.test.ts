@@ -6,7 +6,10 @@ import {
   setupOLXScrapingMocks,
 } from '../../../tests/mocks/playwright.mock.js';
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
+import { clearOlxCategoryStateCache } from './category-filters.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
+import { OLXPTScraper } from './olx-pt.scraper.js';
+import { OlxScraperFactory } from './scraper.factory.js';
 import {
   applyOlxCategoryFilters,
   applyOlxSearchFilters,
@@ -120,7 +123,9 @@ describe('OLX Poland search filters', () => {
 
     expect(predicate(matching)).toBe(true);
     expect(predicate({ ...matching, createdAt: new Date('2026-12-29T08:59:59Z') })).toBe(false);
-    expect(predicate({ ...matching, createdAt: new Date('2026-12-29T11:00:01Z') })).toBe(false);
+    // Minor clock skew between local machine and OLX should not drop brand-new ads.
+    expect(predicate({ ...matching, createdAt: new Date('2026-12-29T11:00:05Z') })).toBe(true);
+    expect(predicate({ ...matching, createdAt: new Date('2026-12-29T11:05:01Z') })).toBe(false);
     expect(predicate({ ...matching, createdAt: undefined })).toBe(false);
     expect(predicate({ ...matching, negotiable: false })).toBe(false);
     expect(predicate({ ...matching, negotiable: undefined })).toBe(false);
@@ -144,6 +149,7 @@ describe('OLX Poland filtered searches', () => {
 
   beforeEach(() => {
     resetPlaywrightMocks();
+    clearOlxCategoryStateCache();
     const { browser } = createPlaywrightMocks();
     ({ mockPage } = setupOLXScrapingMocks());
     scraper = new OLXPLScraper(browser);
@@ -232,9 +238,9 @@ describe('OLX Poland filtered searches', () => {
   });
 
   it.each([
-    [{ category: '12345678' }, 'Unknown or ambiguous OLX Poland category'],
-    [{ category: 'https://other.invalid' }, 'Use an OLX Poland category ID or path'],
-    [{ location: '/other.invalid' }, 'Use an OLX Poland location name or slug'],
+    [{ category: '12345678' }, 'Unknown or ambiguous olx.pl category'],
+    [{ category: 'https://other.invalid' }, 'Use a olx.pl category ID or path'],
+    [{ location: '/other.invalid' }, 'Use a valid olx.pl location name or slug'],
     [{ category: '84', condition: 'used' }, 'Category does not offer condition'],
     [
       { category: '1197', attributes: { filter_enum_disksize_desktops: 'invalid' } },
@@ -281,11 +287,124 @@ describe('OLX Poland filtered searches', () => {
     expect(result.data.hasNextPage).toBe(true);
   });
 
+  it('trims surrounding whitespace from location and caches the category catalog across searches', async () => {
+    const first = await scraper.scrape({
+      ...search,
+      category: '1197' as CategoryId,
+      location: ' Warszawa ' as LocationId,
+    });
+    const second = await scraper.scrape({
+      ...search,
+      category: '84' as CategoryId,
+      condition: 'damaged',
+    });
+
+    assertIsSuccess(first);
+    assertIsSuccess(second);
+    expect(new URL(mockPage.goto.mock.calls[0]![0]).pathname).toBe(`/${categoryPath}/warszawa/`);
+    expect(
+      (mockPage as unknown as { request: { get: ReturnType<typeof vi.fn> } }).request.get
+    ).toHaveBeenCalledOnce();
+  });
+
   it('returns an empty page when the local filters exclude every listing', async () => {
+    const html = prerendered({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: 'https://www.olx.pl/anuncios/iphone-13-pro-max-ID123.html',
+              price: { regularPrice: { value: 800, negotiable: false } },
+            },
+            {
+              url: 'https://www.olx.pl/anuncios/samsung-galaxy-s21-ID456.html',
+              price: { regularPrice: { value: 600, negotiable: false } },
+            },
+          ],
+        },
+      },
+    });
+    mockPage.goto.mockResolvedValue({ text: () => Promise.resolve(html) });
     const result = await scraper.scrape({ ...search, query: 'telefon', negotiableOnly: true });
 
     assertIsSuccess(result);
     expect(result.data.listings).toEqual([]);
     expect(result.data.totalCount).toBe(2);
+  });
+
+  it('fails instead of returning [] when local filters are active but prerendered metadata is unavailable', async () => {
+    const result = await scraper.scrape({ ...search, query: 'telefon', negotiableOnly: true });
+
+    assertIsError(result);
+    expect(result.error.message).toContain(
+      'could not read page metadata required for local filters'
+    );
+  });
+
+  it('builds /uk/<category>/<location>/q-<query>/ URLs on olx.ua', async () => {
+    const { browser } = createPlaywrightMocks();
+    ({ mockPage } = setupOLXScrapingMocks());
+    const uaState = {
+      categories: { list: { 37: { id: 37, path: 'elektronika', name: 'Електроніка' } } },
+      listing: { filters: { data: {} } },
+    };
+    Object.assign(mockPage, {
+      request: {
+        get: vi.fn().mockResolvedValue({
+          ok: () => true,
+          text: () => Promise.resolve(prerendered(uaState)),
+          dispose: vi.fn(),
+        }),
+      },
+    });
+    const uaScraper = new OlxScraperFactory(browser).getScraper('olx.ua');
+    const result = await uaScraper.scrape({
+      domain: 'olx.ua',
+      category: 'elektronika' as CategoryId,
+      location: 'kiev' as LocationId,
+      query: 'macbook',
+      distance: 30,
+      photosOnly: true,
+      sellerType: 'private',
+      shippingOnly: true,
+    });
+
+    assertIsSuccess(result);
+    const url = new URL(mockPage.goto.mock.calls[0]![0]);
+    expect(url.pathname).toBe('/uk/elektronika/kiev/q-macbook/');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      courier: '1',
+      'search[dist]': '30',
+      'search[photos]': '1',
+      'search[private_business]': 'private',
+    });
+  });
+
+  it('percent-encodes Unicode category paths on olx.pt', async () => {
+    const { browser } = createPlaywrightMocks();
+    ({ mockPage } = setupOLXScrapingMocks());
+    const ptState = {
+      categories: { list: { 30: { id: 30, path: 'animais/peixes/ciclídeo', name: 'Ciclídeo' } } },
+      listing: { filters: { data: {} } },
+    };
+    Object.assign(mockPage, {
+      request: {
+        get: vi.fn().mockResolvedValue({
+          ok: () => true,
+          text: () => Promise.resolve(prerendered(ptState)),
+          dispose: vi.fn(),
+        }),
+      },
+    });
+    const ptScraper = new OLXPTScraper(browser);
+    const result = await ptScraper.scrape({
+      domain: 'olx.pt',
+      category: '30' as CategoryId,
+      query: 'aquario',
+    });
+
+    assertIsSuccess(result);
+    const url = new URL(mockPage.goto.mock.calls[0]![0]);
+    expect(url.pathname).toBe('/animais/peixes/cicl%C3%ADdeo/q-aquario/');
   });
 });

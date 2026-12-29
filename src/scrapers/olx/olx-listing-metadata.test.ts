@@ -9,6 +9,9 @@ import {
 } from '../../../tests/mocks/playwright.mock.js';
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
+import { OLXPTScraper } from './olx-pt.scraper.js';
+import { parseOlxState } from './olx-state.js';
+import { OlxScraperFactory } from './scraper.factory.js';
 
 describe('OLX Poland listing metadata', () => {
   const search = { domain: 'olx.pl', query: 'telefon' } as const;
@@ -99,6 +102,7 @@ describe('OLX Poland listing metadata', () => {
       hasShipping: true,
       sellerPaidDelivery: false,
       shippingBasePrice: 9.99,
+      shippingCurrency: 'PLN',
       createdAt: new Date(createdTime),
       refreshedAt: new Date(lastRefreshTime),
       expiresAt: new Date(validToTime),
@@ -306,6 +310,212 @@ describe('OLX Poland listing metadata', () => {
     expect(result.data).not.toHaveProperty('isBusiness');
   });
 
+  it('omits empty attribute arrays and maps Odnowione to refurbished', async () => {
+    withState({
+      ad: {
+        ad: {
+          url: detailUrl,
+          itemCondition: 'Odnowione',
+          params: [
+            { key: 'empty_list', name: 'Empty', value: '', normalizedValue: [] },
+            { key: 'valid', name: 'Valid', value: 'Yes', normalizedValue: 'yes' },
+          ],
+        },
+      },
+    });
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data.condition).toBe('refurbished');
+    expect(result.data.attributes).toEqual([
+      { key: 'valid', label: 'Valid', value: 'yes', valueLabel: 'Yes' },
+    ]);
+  });
+
+  it('reads detail metadata even when the prerendered state also contains an empty listing.ads array', async () => {
+    withState({
+      listing: { listing: { ads: [] } },
+      ad: {
+        ad: {
+          url: detailUrl,
+          isBusiness: true,
+          delivery: { rock: { active: true } },
+        },
+      },
+    });
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data).toMatchObject({ isBusiness: true, hasShipping: true });
+  });
+
+  it('parses window.__PRERENDERED_STATE__ when preceded by another statement on the same line', async () => {
+    const literal = JSON.stringify(
+      JSON.stringify({ ad: { ad: { url: detailUrl, isBusiness: true } } })
+    );
+    mockPage.goto.mockResolvedValue({
+      text: vi
+        .fn()
+        .mockResolvedValue(
+          `<SCRIPT id="olx-init-config">window.__CONFIG__={};window.__PRERENDERED_STATE__=${literal};</SCRIPT>`
+        ),
+    } as unknown as Response);
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data.isBusiness).toBe(true);
+  });
+
+  it('preserves per-slot isPromoted when the same listing appears both promoted and organic', async () => {
+    const baseUrl = 'https://www.olx.pl/anuncios/iphone-13-pro-max-ID123.html';
+    mockPage.$$eval.mockResolvedValueOnce([
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Cpromoted',
+      },
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Corganic',
+      },
+    ]);
+    withState({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: baseUrl,
+              searchReason: 'promoted',
+              isPromoted: true,
+              price: { regularPrice: { value: 800, currencyCode: 'PLN' } },
+            },
+            {
+              url: baseUrl,
+              searchReason: 'organic',
+              isPromoted: false,
+            },
+          ],
+        },
+      },
+    });
+
+    const all = await scraper.scrape(search);
+    assertIsSuccess(all);
+    expect(
+      all.data.listings.map(l => ({
+        url: l.url,
+        isPromoted: l.isPromoted,
+        priceValue: l.priceValue,
+      }))
+    ).toEqual([
+      { url: `${baseUrl}?search_reason=search%7Cpromoted`, isPromoted: true, priceValue: 800 },
+      { url: `${baseUrl}?search_reason=search%7Corganic`, isPromoted: false, priceValue: 800 },
+    ]);
+
+    mockPage.$$eval.mockResolvedValueOnce([
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Cpromoted',
+      },
+      {
+        title: 'iPhone 13 Pro Max',
+        price: '800 zł',
+        location: 'Warszawa',
+        imageUrl: '',
+        relativeUrl: '/anuncios/iphone-13-pro-max-ID123.html?search_reason=search%7Corganic',
+      },
+    ]);
+    const organicOnly = await scraper.scrape({ ...search, excludePromoted: true });
+    assertIsSuccess(organicOnly);
+    expect(organicOnly.data.listings).toHaveLength(1);
+    expect(organicOnly.data.listings[0]).toMatchObject({
+      url: `${baseUrl}?search_reason=search%7Corganic`,
+      isPromoted: false,
+      priceValue: 800,
+    });
+  });
+
+  it('extracts RON shipping prices, contact.courier and localized condition labels on olx.ro', async () => {
+    const roScraper = new OlxScraperFactory(createPlaywrightMocks().browser).getScraper('olx.ro');
+    ({ mockPage } = setupOLXScrapingMocks());
+    withState({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: 'https://www.olx.ro/anuncios/iphone-13-pro-max-ID123.html',
+              price: { regularPrice: { value: 2500, currencyCode: 'RON', negotiable: true } },
+              contact: { courier: true },
+              payAndShip: {
+                sellerPaidDeliveryEnabled: false,
+                deliveryPrice: { baseAmount: { currency: 'RON', cents: 1349 } },
+              },
+              itemCondition: 'Nou',
+            },
+          ],
+        },
+      },
+    });
+
+    const result = await roScraper.scrape({ domain: 'olx.ro', query: 'iphone' });
+    assertIsSuccess(result);
+    expect(result.data.listings[0]).toMatchObject({
+      hasShipping: true,
+      priceValue: 2500,
+      currency: 'RON',
+      negotiable: true,
+      condition: 'new',
+      shippingBasePrice: 13.49,
+      shippingCurrency: 'RON',
+    });
+  });
+
+  it('joins Standvirtual partner cards on olx.pt and fetches canonical /d/anuncio/ details', async () => {
+    const ptScraper = new OLXPTScraper(createPlaywrightMocks().browser);
+    ({ mockPage } = setupOLXScrapingMocks());
+    const canonicalUrl = 'https://www.olx.pt/d/anuncio/skoda-octavia-IDJBaJ1.html';
+    const externalUrl = 'https://www.standvirtual.com/carros/anuncio/skoda-octavia-ID8Q0ZeD.html';
+    mockPage.$$eval.mockResolvedValueOnce([{ title: 'Skoda Octavia', relativeUrl: externalUrl }]);
+    withState({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: canonicalUrl,
+              externalUrl,
+              isBusiness: true,
+              price: { regularPrice: { value: 18990, currencyCode: 'EUR' } },
+            },
+          ],
+        },
+      },
+    });
+
+    const searchResult = await ptScraper.scrape({ domain: 'olx.pt', query: 'skoda' });
+    assertIsSuccess(searchResult);
+    expect(searchResult.data.listings[0]).toMatchObject({
+      id: '8Q0ZeD',
+      priceValue: 18990,
+      currency: 'EUR',
+      isBusiness: true,
+    });
+
+    withState({ ad: { ad: { url: canonicalUrl, itemCondition: 'Usado' } } });
+    mockPage.url.mockReturnValue(canonicalUrl);
+    const details = await ptScraper.getListingDetails(searchResult.data.listings[0]!.id);
+    assertIsSuccess(details);
+    expect(mockPage.goto.mock.calls.at(-1)?.[0]).toBe(canonicalUrl);
+    expect(details.data).toMatchObject({ id: '8Q0ZeD', condition: 'used', url: canonicalUrl });
+  });
+
   it('reads metadata when a cached card without an OLX ID redirects to its ad', async () => {
     mockPage.$$eval.mockResolvedValueOnce([
       { title: 'Promoted listing', relativeUrl: '/promoted/redirect?ad=123' },
@@ -322,4 +532,98 @@ describe('OLX Poland listing metadata', () => {
     expect(mockPage.goto.mock.calls.at(-1)?.[0]).toBe(card!.url);
     expect(result.data).toMatchObject({ id: card!.id, hasShipping: false });
   });
+
+  it('rejects non-partner detail navigations that redirect off-origin', async () => {
+    mockPage.url.mockReturnValue('https://other.invalid/d/oferta/phish-IDXyz123.html');
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsError(result);
+    expect(result.error.message).toBe(`Could not verify the OLX listing for ID ${listingId}`);
+  });
+
+  it('ignores same-origin externalUrl entries and non-HTTP card hrefs', async () => {
+    const victimUrl = 'https://www.olx.pl/d/oferta/victim-CID5-IDvictim1.html';
+    const attackerUrl = 'https://www.olx.pl/d/oferta/attacker-CID5-IDattack1.html';
+    mockPage.$$eval.mockResolvedValueOnce([
+      { title: 'Victim card', relativeUrl: victimUrl },
+      { title: 'Script card', relativeUrl: 'javascript:alert(1)' },
+    ]);
+    withState({
+      listing: {
+        listing: {
+          ads: [
+            {
+              url: attackerUrl,
+              externalUrl: victimUrl,
+              isBusiness: true,
+            },
+          ],
+        },
+      },
+    });
+
+    const searchResult = await scraper.scrape(search);
+    assertIsSuccess(searchResult);
+    expect(searchResult.data.listings).toHaveLength(1);
+    expect(searchResult.data.listings[0]).not.toHaveProperty('isBusiness');
+
+    mockPage.url.mockReturnValue(victimUrl);
+    const details = await scraper.getListingDetails(searchResult.data.listings[0]!.id);
+    assertIsSuccess(details);
+    expect(mockPage.goto.mock.calls.at(-1)?.[0]).toBe(victimUrl);
+  });
+
+  it('handles malformed HTML and long ID-like hrefs linearly without catastrophic backtracking', () => {
+    const start = Date.now();
+    expect(parseOlxState('<script '.repeat(5000))).toBeUndefined();
+    expect(parseOlxState('<script id="olx-init-config">'.repeat(5000))).toBeUndefined();
+    const id = (scraper as unknown as { extractListingId(url: string): string }).extractListingId(
+      `${'IDa'.repeat(15000)}x`
+    );
+    expect(id).toMatch(/^u/);
+    expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('caps scraped attribute count and string lengths', async () => {
+    const huge = 'x'.repeat(1000);
+    withState({
+      ad: {
+        ad: {
+          url: detailUrl,
+          params: Array.from({ length: 60 }, (_, i) => ({
+            key: `attr_${i}`,
+            name: huge,
+            value: huge,
+            normalizedValue: huge,
+          })),
+        },
+      },
+    });
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data.attributes).toHaveLength(50);
+    expect(result.data.attributes?.[0]?.value).toHaveLength(500);
+    expect(result.data.attributes?.[0]?.label).toHaveLength(500);
+    expect(result.data.attributes?.[0]?.valueLabel).toHaveLength(500);
+  });
+
+  it.each(['__proto__', 'constructor', 'toString', 'CONSTRUCTOR'])(
+    'ignores Object.prototype keys in itemCondition (%s)',
+    async prototypeKey => {
+      withState({
+        ad: {
+          ad: {
+            url: detailUrl,
+            itemCondition: prototypeKey,
+          },
+        },
+      });
+
+      const result = await scraper.getListingDetails(listingId);
+      assertIsSuccess(result);
+      expect(result.data).not.toHaveProperty('condition');
+      expect(() => ListingSchema.parse(result.data)).not.toThrow();
+    }
+  );
 });

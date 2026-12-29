@@ -1,9 +1,13 @@
 import { request, type APIRequestContext } from 'playwright';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   categoryFiltersFromState,
+  clearOlxCategoryStateCache,
+  fetchOlxCategoryState,
+  isOlxCategoryReference,
   resolveOlxCategory,
 } from '../../scrapers/olx/category-filters.js';
+import { DEFAULT_USER_AGENT } from '../../scrapers/olx/domain-config.js';
 import { GetCategoryFiltersTool } from './get-category-filters.tool.js';
 
 vi.mock('playwright', () => ({ request: { newContext: vi.fn() } }));
@@ -101,13 +105,80 @@ const mockRequest = (html = stateHtml(state), status = 200) => {
 };
 
 describe('OLX category catalog', () => {
-  it('resolves known IDs, full slug paths and unique short slugs', () => {
-    for (const reference of ['1197', `/${category.path}/`, 'komputery-stacjonarne']) {
-      expect(resolveOlxCategory(state, reference)).toEqual(expectedCategory);
+  it('resolves known IDs, full slug paths, mixed-case/Unicode paths and unique short slugs', () => {
+    const unicodeState = {
+      ...state,
+      categories: {
+        list: {
+          ...state.categories.list,
+          30: { id: 30, path: 'animais/peixes/ciclídeo', name: 'Ciclídeo' },
+          31: { id: 31, path: 'desporto-e-lazer/Caca', name: 'Caça' },
+          32: { id: 32, path: 'avtochasti-aksesoari/aksesоari', name: 'Аксесоари' },
+        },
+      },
+    };
+    for (const reference of [
+      '1197',
+      `/${category.path}/`,
+      'Elektronika/Komputery/Komputery-Stacjonarne',
+      'komputery-stacjonarne',
+    ]) {
+      expect(resolveOlxCategory(unicodeState, reference)).toEqual(expectedCategory);
     }
+    expect(resolveOlxCategory(unicodeState, 'animais/peixes/ciclídeo')).toEqual({
+      id: '30',
+      path: 'animais/peixes/ciclídeo',
+      name: 'Ciclídeo',
+    });
+    expect(resolveOlxCategory(unicodeState, 'desporto-e-lazer/caca')).toEqual({
+      id: '31',
+      path: 'desporto-e-lazer/Caca',
+      name: 'Caça',
+    });
+    expect(resolveOlxCategory(unicodeState, 'avtochasti-aksesoari/aksesоari')).toEqual({
+      id: '32',
+      path: 'avtochasti-aksesoari/aksesоari',
+      name: 'Аксесоари',
+    });
     expect(resolveOlxCategory(state, 'pozostale')).toBeUndefined();
     expect(resolveOlxCategory(state, '99999')).toBeUndefined();
     expect(resolveOlxCategory(state, 'elektronika/../praca')).toBeUndefined();
+  });
+
+  it('normalizes slash-heavy category references in linear time', () => {
+    const start = Date.now();
+    expect(isOlxCategoryReference(`a${'/'.repeat(40_000)}b`)).toBe(false);
+    expect(resolveOlxCategory(state, `///${category.path}///`)).toEqual(expectedCategory);
+    expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('retains only category and filter slices when fetching catalog state', async () => {
+    const html = stateHtml({
+      ...state,
+      listing: {
+        ...state.listing,
+        listing: { ...state.listing.listing, ads: [{ id: 1, title: 'Large ad payload' }] },
+      },
+      extraBulkData: 'should-not-be-cached',
+    });
+    const dispose = vi.fn().mockResolvedValue(undefined);
+    const requestContext = {
+      get: vi.fn().mockResolvedValue({
+        ok: () => true,
+        status: () => 200,
+        text: async () => html,
+        dispose,
+      }),
+    } as unknown as APIRequestContext;
+
+    const cached = (await fetchOlxCategoryState('olx.pl', requestContext)) as Record<
+      string,
+      unknown
+    >;
+    expect(cached).not.toHaveProperty('extraBulkData');
+    expect((cached['listing'] as Record<string, unknown>)['listing']).toBeUndefined();
+    expect(resolveOlxCategory(cached, '1197')).toEqual(expectedCategory);
+    expect(categoryFiltersFromState(cached, '1197')).toHaveLength(2);
   });
 
   it('selects definitions and options for the requested category', () => {
@@ -140,15 +211,28 @@ describe('OLX category catalog', () => {
     expect(categoryFiltersFromState(undefined)).toEqual([]);
   });
 
-  it('omits enum filters without selectable values', () => {
-    const listing = { filters: { data: emptyEnumFilters } };
+  it('omits enum and non-checkbox boolean filters without selectable values', () => {
+    const listing = {
+      filters: {
+        data: {
+          ...emptyEnumFilters,
+          filter_bool_toggle: [
+            { type: 'toggle', label: 'Toggle', values: [], options: [{ categories: [84] }] },
+          ],
+        },
+      },
+    };
     expect(categoryFiltersFromState({ listing }, '84')).toEqual([]);
   });
 });
 
 describe('GetCategoryFiltersTool', () => {
-  it('loads the catalog from the fixed listing URL and closes the request context', async () => {
-    const { get, close, dispose } = mockRequest();
+  beforeEach(() => {
+    clearOlxCategoryStateCache();
+  });
+
+  it('loads the catalog with the browser user-agent, caches it, and closes the request context', async () => {
+    const { newContext, get, close, dispose } = mockRequest();
     const tool = new GetCategoryFiltersTool();
 
     await expect(tool.execute({ domain: 'olx.pl', category: '1197' })).resolves.toEqual({
@@ -159,12 +243,21 @@ describe('GetCategoryFiltersTool', () => {
         filters: categoryFiltersFromState(state),
       },
     });
+    expect(newContext).toHaveBeenCalledWith({ userAgent: DEFAULT_USER_AGENT });
     expect(get).toHaveBeenCalledWith('https://www.olx.pl/oferty/', {
       maxRedirects: 0,
       timeout: 15_000,
     });
     expect(dispose).toHaveBeenCalledOnce();
     expect(close).toHaveBeenCalledOnce();
+
+    // Second call reuses the cached state without opening a new request context.
+    await expect(tool.execute({ domain: 'olx.pl', category: '4' })).resolves.toMatchObject({
+      success: true,
+      data: { category: { id: '4', path: 'praca' } },
+    });
+    expect(newContext).toHaveBeenCalledOnce();
+    expect(get).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -184,9 +277,27 @@ describe('GetCategoryFiltersTool', () => {
   it('rejects unsupported portals before fetching', async () => {
     const { newContext } = mockRequest();
     const tool = new GetCategoryFiltersTool();
-    expect(tool.inputSchema.safeParse({ domain: 'olx.pt', category: '1197' }).success).toBe(false);
+    expect(tool.inputSchema.safeParse({ domain: 'olx.de', category: '1197' }).success).toBe(false);
     expect(newContext).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['olx.pt', 'https://www.olx.pt/ads/'],
+    ['olx.pl', 'https://www.olx.pl/oferty/'],
+    ['olx.bg', 'https://www.olx.bg/ads/'],
+    ['olx.ro', 'https://www.olx.ro/oferte/'],
+    ['olx.ua', 'https://www.olx.ua/uk/list/'],
+  ] as const)(
+    'fetches the canonical catalog URL for %s and isolates per-domain cache',
+    async (domain, expectedUrl) => {
+      const { get } = mockRequest();
+      const tool = new GetCategoryFiltersTool();
+
+      const result = await tool.execute({ domain, category: '1197' });
+      expect(result).toMatchObject({ success: true, data: { domain, category: expectedCategory } });
+      expect(get).toHaveBeenCalledWith(expectedUrl, { maxRedirects: 0, timeout: 15_000 });
+    }
+  );
 
   it('reports an unknown category and closes the request context', async () => {
     const { close } = mockRequest();
@@ -199,16 +310,26 @@ describe('GetCategoryFiltersTool', () => {
   });
 
   it.each([
-    { html: '', status: 200, message: 'OLX category filter data is unavailable' },
-    { html: '', status: 403, message: 'Could not load OLX category filters (HTTP 403)' },
-  ])('reports unavailable catalog data ($status)', async ({ html, status, message }) => {
-    const { close, dispose } = mockRequest(html, status);
-    const tool = new GetCategoryFiltersTool();
-    await expect(tool.execute({ domain: 'olx.pl', category: '1197' })).resolves.toMatchObject({
-      success: false,
-      error: { message },
-    });
-    expect(dispose).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledOnce();
-  });
+    { html: '', status: 200, message: 'OLX category filter data is unavailable for olx.pl' },
+    { html: '', status: 403, message: 'Could not load olx.pl category filters (HTTP 403)' },
+  ])(
+    'reports unavailable catalog data ($status) without caching the failure',
+    async ({ html, status, message }) => {
+      const { close, dispose } = mockRequest(html, status);
+      const tool = new GetCategoryFiltersTool();
+      await expect(tool.execute({ domain: 'olx.pl', category: '1197' })).resolves.toMatchObject({
+        success: false,
+        error: { message },
+      });
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+
+      // A subsequent request retries rather than reusing the failure.
+      const retry = mockRequest();
+      await expect(tool.execute({ domain: 'olx.pl', category: '1197' })).resolves.toMatchObject({
+        success: true,
+      });
+      expect(retry.get).toHaveBeenCalledOnce();
+    }
+  );
 });
