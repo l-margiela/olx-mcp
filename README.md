@@ -97,14 +97,24 @@ npx olx-mcp --transport http --port 3000
 | `--transport stdio\|http` | `OLX_MCP_TRANSPORT` | `stdio` |
 | `--host` | `OLX_MCP_HOST` | `127.0.0.1` |
 | `--port` | `OLX_MCP_PORT` | `3000` |
-| `--allowed-hosts` (comma-separated `host:port`) | `OLX_MCP_ALLOWED_HOSTS` | loopback addresses when bound to loopback |
+| `--allowed-hosts` (comma-separated `host:port`) | `OLX_MCP_ALLOWED_HOSTS` | loopback addresses on loopback; required on non-loopback unless `--allow-any-host` |
+| `--allow-any-host` | `OLX_MCP_ALLOW_ANY_HOST` | `false` |
+| `--allowed-origins` (comma-separated origins) | `OLX_MCP_ALLOWED_ORIGINS` | none (rejects browser `Origin` headers unless configured) |
+| `--auth-token` | `OLX_MCP_AUTH_TOKEN` | none (when set, requires `Authorization: Bearer <token>` on `/mcp`) |
+| `--max-concurrency` (`1`–`32`) | `OLX_MCP_MAX_CONCURRENCY` | `4` |
 
-The server runs in stateless mode: every request is independent and all clients share
-one browser instance. It has no authentication. Bound to `127.0.0.1` (the default),
-it only accepts requests whose `Host` header is a loopback address, which protects
-against DNS rebinding. If you bind it to another interface (e.g. `--host 0.0.0.0` inside
-a container), keep it on a private network and set `--allowed-hosts` to the names
-clients use, e.g. `--allowed-hosts olx-mcp:3000`.
+The server runs in stateless JSON-response mode (`enableJsonResponse: true`, no JSON-RPC batching):
+every `POST /mcp` is independent, all clients share one Chromium instance (with isolated per-request
+Playwright browser contexts, automatic browser crash recovery, bounded concurrency, and client-disconnect
+cancellation), and `GET /health` reports `200 {"status":"ok"}` or `503 {"status":"unhealthy"}`.
+
+- **DNS rebinding & Origin protection:** Bound to `127.0.0.1` (the default), the server enforces loopback
+  `Host` headers across every route and rejects requests with an unexpected `Origin` header (`403`). To use
+  a browser-based client such as MCP Inspector, allow its exact origin with
+  `--allowed-origins http://localhost:6274`.
+- **Containers / non-loopback binds:** Binding to `--host 0.0.0.0` fails closed unless you specify
+  `--allowed-hosts` (e.g. `--allowed-hosts olx-mcp:3000,localhost:3000`) or explicitly opt out with
+  `--allow-any-host`. Set `--auth-token` / `OLX_MCP_AUTH_TOKEN` whenever exposing the endpoint beyond localhost.
 
 Client configuration (e.g. Claude Code `.mcp.json`):
 
@@ -113,7 +123,10 @@ Client configuration (e.g. Claude Code `.mcp.json`):
   "mcpServers": {
     "olx-mcp": {
       "type": "http",
-      "url": "http://127.0.0.1:3000/mcp"
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN_IF_CONFIGURED"
+      }
     }
   }
 }

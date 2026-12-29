@@ -23,6 +23,7 @@ export default [
         Buffer: 'readonly',
         URL: 'readonly',
         URLSearchParams: 'readonly',
+        AbortController: 'readonly',
         AbortSignal: 'readonly',
         // DOM globals: the scraper's extractors are typed against the document
         // they are serialised into and evaluated in.
@@ -64,6 +65,7 @@ export default [
         Buffer: 'readonly',
         URL: 'readonly',
         URLSearchParams: 'readonly',
+        AbortController: 'readonly',
         AbortSignal: 'readonly',
         // Test globals
         describe: 'readonly',

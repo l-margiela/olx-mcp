@@ -28,45 +28,85 @@ export abstract class PlaywrightScraper<TQuery, TResult> implements IScraper<TQu
   abstract validateQuery(query: unknown): query is TQuery;
 
   protected async withPage<T>(fn: (page: Page) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      throw new NonRetryableError('Operation cancelled');
+    }
+
     const newPageOptions: Parameters<typeof this.browser.newPage>[0] = {};
     if (this.config.userAgent) {
       newPageOptions.userAgent = this.config.userAgent;
     }
     const page = await this.browser.newPage(newPageOptions);
 
+    // Close the page immediately on abort so in-flight navigations/waits stop
+    // instead of continuing as orphaned browser tabs after an HTTP client disconnects.
+    const onAbort = () => {
+      void page.close().catch(() => {});
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+
     try {
       if (signal?.aborted) {
-        throw new Error('Operation cancelled');
+        throw new NonRetryableError('Operation cancelled');
       }
 
       page.setDefaultTimeout(this.config.timeout);
       return await fn(page);
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new NonRetryableError('Operation cancelled');
+      }
+      throw error;
     } finally {
-      await page.close();
+      signal?.removeEventListener?.('abort', onAbort);
+      await page.close().catch(() => {});
     }
   }
 
   protected async retryOperation<T>(
     operation: () => Promise<T>,
-    maxRetries: number = this.config.retries
+    maxRetries: number = this.config.retries,
+    signal?: AbortSignal
   ): Promise<T> {
     let lastError: Error;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      if (signal?.aborted) {
+        throw new NonRetryableError('Operation cancelled');
+      }
+
       try {
         return await operation();
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
 
-        if (lastError instanceof NonRetryableError || attempt === maxRetries) {
-          throw lastError;
+        if (lastError instanceof NonRetryableError || signal?.aborted || attempt === maxRetries) {
+          throw signal?.aborted ? new NonRetryableError('Operation cancelled') : lastError;
         }
 
         const delay = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
-        await new Promise(resolve => setTimeout(resolve, delay));
+        await abortableSleep(delay, signal);
       }
     }
 
     throw lastError!;
   }
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new NonRetryableError('Operation cancelled'));
+  }
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new NonRetryableError('Operation cancelled'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
 }

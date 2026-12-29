@@ -16,6 +16,9 @@ vi.mock('playwright', () => ({
   chromium: {
     launch: vi.fn(),
   },
+  request: {
+    newContext: vi.fn(),
+  },
   Browser: vi.fn(),
   Page: vi.fn(),
   ElementHandle: vi.fn(),

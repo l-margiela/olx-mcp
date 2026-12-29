@@ -1,6 +1,6 @@
-import type { APIRequestContext } from 'playwright';
+import { request as playwrightRequest, type APIRequestContext } from 'playwright';
 import type { OlxDomain } from '../../core/types.js';
-import { getDomainConfig } from './domain-config.js';
+import { DEFAULT_USER_AGENT, getDomainConfig } from './domain-config.js';
 import { parseOlxState } from './olx-state.js';
 
 // Unicode letters/digits handle live category slugs on olx.pt (e.g. ciclídeo, Caca)
@@ -231,3 +231,26 @@ export const fetchOlxCategoryState = async (
     await response.dispose();
   }
 };
+
+/**
+ * Load and TTL-cache a domain's category catalog using a standalone Playwright APIRequestContext
+ * so shared in-flight fetches are never aborted when an individual search page closes.
+ */
+export const loadCachedOlxCategoryState = (
+  domain: OlxDomain,
+  signal?: AbortSignal,
+  ttlMs = DEFAULT_CATEGORY_STATE_TTL_MS
+): Promise<unknown> =>
+  getCachedOlxCategoryState(
+    domain,
+    async () => {
+      const context = await playwrightRequest.newContext({ userAgent: DEFAULT_USER_AGENT });
+      try {
+        return await fetchOlxCategoryState(domain, context);
+      } finally {
+        await context.dispose();
+      }
+    },
+    signal,
+    ttlMs
+  );

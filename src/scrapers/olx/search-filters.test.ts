@@ -1,3 +1,4 @@
+import { request, type APIRequestContext } from 'playwright';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CategoryId, LocationId } from '../../core/types.js';
 import {
@@ -142,6 +143,7 @@ describe('OLX Poland filtered searches', () => {
   const search = { domain: 'olx.pl' } as const;
   const categoryPath = 'elektronika/komputery/komputery-stacjonarne';
   let mockPage: ReturnType<typeof setupOLXScrapingMocks>['mockPage'];
+  let mockCatalogGet: ReturnType<typeof vi.fn>;
   let scraper: OLXPLScraper;
 
   const prerendered = (state: unknown) =>
@@ -179,15 +181,15 @@ describe('OLX Poland filtered searches', () => {
         },
       },
     };
-    Object.assign(mockPage, {
-      request: {
-        get: vi.fn().mockResolvedValue({
-          ok: () => true,
-          text: () => Promise.resolve(prerendered(state)),
-          dispose: vi.fn(),
-        }),
-      },
+    mockCatalogGet = vi.fn().mockResolvedValue({
+      ok: () => true,
+      text: () => Promise.resolve(prerendered(state)),
+      dispose: vi.fn().mockResolvedValue(undefined),
     });
+    vi.mocked(request.newContext).mockResolvedValue({
+      get: mockCatalogGet,
+      dispose: vi.fn().mockResolvedValue(undefined),
+    } as unknown as APIRequestContext);
   });
 
   it.each(['1197', 'elektronika/komputery/komputery-stacjonarne'])(
@@ -302,9 +304,7 @@ describe('OLX Poland filtered searches', () => {
     assertIsSuccess(first);
     assertIsSuccess(second);
     expect(new URL(mockPage.goto.mock.calls[0]![0]).pathname).toBe(`/${categoryPath}/warszawa/`);
-    expect(
-      (mockPage as unknown as { request: { get: ReturnType<typeof vi.fn> } }).request.get
-    ).toHaveBeenCalledOnce();
+    expect(mockCatalogGet).toHaveBeenCalledOnce();
   });
 
   it('returns an empty page when the local filters exclude every listing', async () => {
@@ -348,15 +348,14 @@ describe('OLX Poland filtered searches', () => {
       categories: { list: { 37: { id: 37, path: 'elektronika', name: 'Електроніка' } } },
       listing: { filters: { data: {} } },
     };
-    Object.assign(mockPage, {
-      request: {
-        get: vi.fn().mockResolvedValue({
-          ok: () => true,
-          text: () => Promise.resolve(prerendered(uaState)),
-          dispose: vi.fn(),
-        }),
-      },
-    });
+    vi.mocked(request.newContext).mockResolvedValueOnce({
+      get: vi.fn().mockResolvedValue({
+        ok: () => true,
+        text: () => Promise.resolve(prerendered(uaState)),
+        dispose: vi.fn().mockResolvedValue(undefined),
+      }),
+      dispose: vi.fn().mockResolvedValue(undefined),
+    } as unknown as APIRequestContext);
     const uaScraper = new OlxScraperFactory(browser).getScraper('olx.ua');
     const result = await uaScraper.scrape({
       domain: 'olx.ua',
@@ -387,15 +386,14 @@ describe('OLX Poland filtered searches', () => {
       categories: { list: { 30: { id: 30, path: 'animais/peixes/ciclídeo', name: 'Ciclídeo' } } },
       listing: { filters: { data: {} } },
     };
-    Object.assign(mockPage, {
-      request: {
-        get: vi.fn().mockResolvedValue({
-          ok: () => true,
-          text: () => Promise.resolve(prerendered(ptState)),
-          dispose: vi.fn(),
-        }),
-      },
-    });
+    vi.mocked(request.newContext).mockResolvedValueOnce({
+      get: vi.fn().mockResolvedValue({
+        ok: () => true,
+        text: () => Promise.resolve(prerendered(ptState)),
+        dispose: vi.fn().mockResolvedValue(undefined),
+      }),
+      dispose: vi.fn().mockResolvedValue(undefined),
+    } as unknown as APIRequestContext);
     const ptScraper = new OLXPTScraper(browser);
     const result = await ptScraper.scrape({
       domain: 'olx.pt',
