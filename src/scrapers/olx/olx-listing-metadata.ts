@@ -1,4 +1,9 @@
-import type { ListingAttribute, ListingMetadata } from '../../core/types.js';
+import type {
+  DomainConfig,
+  ListingAttribute,
+  ListingMetadata,
+  OlxDomain,
+} from '../../core/types.js';
 import type { ListingMetadataMatch } from './base-olx.scraper.js';
 import { getDomainConfig } from './domain-config.js';
 import { parseOlxState } from './olx-state.js';
@@ -25,6 +30,7 @@ interface OlxAd {
   isPromoted?: unknown;
   searchReason?: unknown;
   user?: { memberSince?: unknown; created?: unknown; lastSeen?: unknown };
+  contact?: { courier?: unknown };
   delivery?: { rock?: { active?: unknown } };
   payAndShip?: {
     sellerPaidDeliveryEnabled?: unknown;
@@ -51,9 +57,6 @@ const readBoundedString = (value: unknown, maxLength = MAX_ATTRIBUTE_TEXT_LENGTH
 };
 
 const readBoolean = (value: unknown) => (typeof value === 'boolean' ? value : undefined);
-
-const OLX_LISTING_PATH = /^\/(?:d\/)?oferta\/[^/]+-ID([A-Za-z0-9]+)\.html$/;
-const OLX_PL_ORIGIN = getDomainConfig('olx.pl').baseUrl;
 
 function readDate(value: unknown): Date | undefined {
   if (
@@ -99,14 +102,21 @@ function readAttributes(params: OlxAdParam[] | undefined): ListingAttribute[] | 
   return attributes.length ? attributes : undefined;
 }
 
-const conditionByLabel = new Map([
-  ['Nowe', 'new'],
-  ['Używane', 'used'],
-  ['Uszkodzone', 'damaged'],
-  ['Odnowione', 'refurbished'],
-]);
+function readConditionFromLabel(
+  label: string | undefined,
+  conditionLabels: DomainConfig['conditionLabels']
+): string | undefined {
+  if (!label) return undefined;
+  if (Object.hasOwn(conditionLabels, label)) return conditionLabels[label];
+  const lower = label.toLowerCase();
+  return Object.hasOwn(conditionLabels, lower) ? conditionLabels[lower] : undefined;
+}
 
-function readMetadata(ad: OlxAd, includeSellerInfo: boolean): ListingMetadata {
+function readMetadata(
+  ad: OlxAd,
+  config: DomainConfig,
+  includeSellerInfo: boolean
+): ListingMetadata {
   const price = ad.price?.regularPrice;
   const amount = price?.value;
   const priceValue =
@@ -119,16 +129,28 @@ function readMetadata(ad: OlxAd, includeSellerInfo: boolean): ListingMetadata {
   const conditionLabel = readString(ad.itemCondition);
   const baseAmount = ad.payAndShip?.deliveryPrice?.baseAmount;
   const cents = baseAmount?.cents;
+  const baseCurrency = readString(baseAmount?.currency);
+  const shippingBasePrice =
+    baseCurrency && typeof cents === 'number' && Number.isSafeInteger(cents) && cents >= 0
+      ? cents / 100
+      : undefined;
   // Detail responses use "created" for the same seller registration date.
   const seller = includeSellerInfo ? ad.user : undefined;
+  // olx.pl reports OLX shipping in delivery.rock.active, while olx.pt/bg/ro/ua report it in contact.courier.
+  const hasShipping =
+    config.shippingField === 'deliveryRock'
+      ? readBoolean(ad.delivery?.rock?.active)
+      : readBoolean(ad.contact?.courier);
 
   const metadata: ListingMetadata = {
-    hasShipping: readBoolean(ad.delivery?.rock?.active),
+    hasShipping,
     priceValue: priceValue ?? (ad.price?.free === true ? 0 : undefined),
     currency: readString(price?.currencyCode),
     negotiable: readBoolean(price?.negotiable),
     condition:
-      itemState ?? vehicleCondition ?? (conditionLabel && conditionByLabel.get(conditionLabel)),
+      itemState ??
+      vehicleCondition ??
+      readConditionFromLabel(conditionLabel, config.conditionLabels),
     createdAt: readDate(ad.createdTime),
     refreshedAt: readDate(ad.lastRefreshTime),
     expiresAt: readDate(ad.validToTime),
@@ -137,13 +159,8 @@ function readMetadata(ad: OlxAd, includeSellerInfo: boolean): ListingMetadata {
     sellerMemberSince: readDate(seller?.memberSince) ?? readDate(seller?.created),
     sellerLastSeen: readDate(seller?.lastSeen),
     sellerPaidDelivery: readBoolean(ad.payAndShip?.sellerPaidDeliveryEnabled),
-    shippingBasePrice:
-      baseAmount?.currency === 'PLN' &&
-      typeof cents === 'number' &&
-      Number.isSafeInteger(cents) &&
-      cents >= 0
-        ? cents / 100
-        : undefined,
+    shippingBasePrice,
+    shippingCurrency: shippingBasePrice !== undefined ? baseCurrency : undefined,
     photoCount:
       Array.isArray(ad.photos) && ad.photos.every(photo => readString(photo))
         ? ad.photos.length
@@ -237,9 +254,11 @@ export function lookupListingMetadata(
 
 export function extractListingMetadataByUrl(
   html: string,
+  domain: OlxDomain,
   includeSellerInfo = true,
   mode?: ListingMetadataMode
 ): ReadonlyMap<string, ListingMetadataMatch> {
+  const config = getDomainConfig(domain);
   const state = parseOlxState(html) as OlxListingState | undefined;
   const searchAds = state?.listing?.listing?.ads;
   const isSearch = mode !== undefined ? mode === 'search' : Array.isArray(searchAds);
@@ -257,7 +276,7 @@ export function extractListingMetadataByUrl(
     }
 
     const key = `${url.origin}${url.pathname}`;
-    const metadata = readMetadata(ad, includeSellerInfo);
+    const metadata = readMetadata(ad, config, includeSellerInfo);
     const searchReason = readString(ad.searchReason);
     accumulateMatch(accumulated, key, url, metadata, searchReason);
 
@@ -267,16 +286,16 @@ export function extractListingMetadataByUrl(
       const external = new URL(ad.externalUrl);
       if (
         (external.protocol !== 'https:' && external.protocol !== 'http:') ||
-        external.origin === OLX_PL_ORIGIN ||
+        external.origin === config.baseUrl ||
         external.username ||
         external.password
       ) {
         continue;
       }
       const externalKey = `${external.origin}${external.pathname}`;
-      const expectedId = url.pathname.match(OLX_LISTING_PATH)?.[1];
+      const expectedId = url.pathname.match(config.urlPatterns.detailPathPattern)?.[1];
       const canonical =
-        expectedId && url.origin === OLX_PL_ORIGIN && !url.username && !url.password
+        expectedId && url.origin === config.baseUrl && !url.username && !url.password
           ? { url: key, expectedId }
           : undefined;
       accumulateMatch(accumulated, externalKey, external, metadata, searchReason, canonical);

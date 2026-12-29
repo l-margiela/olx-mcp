@@ -8,6 +8,8 @@ import {
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
 import { clearOlxCategoryStateCache } from './category-filters.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
+import { OLXPTScraper } from './olx-pt.scraper.js';
+import { OlxScraperFactory } from './scraper.factory.js';
 import {
   applyOlxCategoryFilters,
   applyOlxSearchFilters,
@@ -236,9 +238,9 @@ describe('OLX Poland filtered searches', () => {
   });
 
   it.each([
-    [{ category: '12345678' }, 'Unknown or ambiguous OLX Poland category'],
-    [{ category: 'https://other.invalid' }, 'Use an OLX Poland category ID or path'],
-    [{ location: '/other.invalid' }, 'Use an OLX Poland location name or slug'],
+    [{ category: '12345678' }, 'Unknown or ambiguous olx.pl category'],
+    [{ category: 'https://other.invalid' }, 'Use a olx.pl category ID or path'],
+    [{ location: '/other.invalid' }, 'Use a valid olx.pl location name or slug'],
     [{ category: '84', condition: 'used' }, 'Category does not offer condition'],
     [
       { category: '1197', attributes: { filter_enum_disksize_desktops: 'invalid' } },
@@ -337,5 +339,72 @@ describe('OLX Poland filtered searches', () => {
     expect(result.error.message).toContain(
       'could not read page metadata required for local filters'
     );
+  });
+
+  it('builds /uk/<category>/<location>/q-<query>/ URLs on olx.ua', async () => {
+    const { browser } = createPlaywrightMocks();
+    ({ mockPage } = setupOLXScrapingMocks());
+    const uaState = {
+      categories: { list: { 37: { id: 37, path: 'elektronika', name: 'Електроніка' } } },
+      listing: { filters: { data: {} } },
+    };
+    Object.assign(mockPage, {
+      request: {
+        get: vi.fn().mockResolvedValue({
+          ok: () => true,
+          text: () => Promise.resolve(prerendered(uaState)),
+          dispose: vi.fn(),
+        }),
+      },
+    });
+    const uaScraper = new OlxScraperFactory(browser).getScraper('olx.ua');
+    const result = await uaScraper.scrape({
+      domain: 'olx.ua',
+      category: 'elektronika' as CategoryId,
+      location: 'kiev' as LocationId,
+      query: 'macbook',
+      distance: 30,
+      photosOnly: true,
+      sellerType: 'private',
+      shippingOnly: true,
+    });
+
+    assertIsSuccess(result);
+    const url = new URL(mockPage.goto.mock.calls[0]![0]);
+    expect(url.pathname).toBe('/uk/elektronika/kiev/q-macbook/');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      courier: '1',
+      'search[dist]': '30',
+      'search[photos]': '1',
+      'search[private_business]': 'private',
+    });
+  });
+
+  it('percent-encodes Unicode category paths on olx.pt', async () => {
+    const { browser } = createPlaywrightMocks();
+    ({ mockPage } = setupOLXScrapingMocks());
+    const ptState = {
+      categories: { list: { 30: { id: 30, path: 'animais/peixes/ciclídeo', name: 'Ciclídeo' } } },
+      listing: { filters: { data: {} } },
+    };
+    Object.assign(mockPage, {
+      request: {
+        get: vi.fn().mockResolvedValue({
+          ok: () => true,
+          text: () => Promise.resolve(prerendered(ptState)),
+          dispose: vi.fn(),
+        }),
+      },
+    });
+    const ptScraper = new OLXPTScraper(browser);
+    const result = await ptScraper.scrape({
+      domain: 'olx.pt',
+      category: '30' as CategoryId,
+      query: 'aquario',
+    });
+
+    assertIsSuccess(result);
+    const url = new URL(mockPage.goto.mock.calls[0]![0]);
+    expect(url.pathname).toBe('/animais/peixes/cicl%C3%ADdeo/q-aquario/');
   });
 });

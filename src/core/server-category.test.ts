@@ -24,7 +24,9 @@ it('advertises category filter discovery alongside the existing MCP tools', asyn
     expect(tools.find(tool => tool.name === 'getCategoryFilters')?.inputSchema).toMatchObject({
       type: 'object',
       required: ['domain', 'category'],
-      properties: { domain: { const: 'olx.pl' } },
+      properties: {
+        domain: { enum: ['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua'] },
+      },
     });
   } finally {
     await client.close();

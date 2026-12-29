@@ -5,6 +5,7 @@ import {
   SearchResult,
   Listing,
   ListingMetadata,
+  LocationId,
   Result,
   createResult,
   createError,
@@ -14,7 +15,24 @@ import {
   ListingDetailsOptions,
 } from '../../core/types.js';
 import { DEFAULT_USER_AGENT, getDomainConfig } from './domain-config.js';
-import { lookupListingMetadata, type ListingMetadataMode } from './olx-pl-listing-metadata.js';
+import {
+  categoryFiltersFromState,
+  encodeCategoryPath,
+  fetchOlxCategoryState,
+  getCachedOlxCategoryState,
+  isOlxCategoryReference,
+  resolveOlxCategory,
+} from './category-filters.js';
+import {
+  extractListingMetadataByUrl,
+  lookupListingMetadata,
+  type ListingMetadataMode,
+} from './olx-listing-metadata.js';
+import {
+  applyOlxCategoryFilters,
+  applyOlxSearchFilters,
+  createOlxListingPredicate,
+} from './search-filters.js';
 import {
   extractDescriptionText,
   extractDetailPriceText,
@@ -34,6 +52,8 @@ export interface ListingMetadataMatch {
 
 export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, SearchResult> {
   private static readonly URL_CACHE_LIMIT = 2000;
+  private static readonly LOCATION_PATH =
+    /^[\p{L}\p{N}][\p{L}\p{N} ._-]*(?:\/[\p{L}\p{N}][\p{L}\p{N} ._-]*)*$/u;
 
   protected readonly domainConfig: DomainConfig;
   private readonly urlCache = new Map<string, ListingDetailTarget>();
@@ -113,20 +133,76 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     }, signal);
   }
 
-  protected validateSearchFilters(_filters: SearchFilters): void {}
+  protected validateSearchFilters(filters: SearchFilters): void {
+    const { category, attributes, distance } = filters;
+    const rawLocation = filters.location;
+    const location = rawLocation?.trim();
+    if (
+      rawLocation !== undefined &&
+      rawLocation.length > 0 &&
+      (!location || !BaseOlxScraper.LOCATION_PATH.test(location))
+    ) {
+      throw new NonRetryableError(`Use a valid ${this.domainConfig.domain} location name or slug`);
+    }
+    if (distance !== undefined && !location) {
+      throw new NonRetryableError('Distance requires a location');
+    }
+    if (attributes && Object.keys(attributes).length > 0 && !category) {
+      throw new NonRetryableError('Attributes require a category');
+    }
+    if (category && !isOlxCategoryReference(category)) {
+      throw new NonRetryableError(`Use a ${this.domainConfig.domain} category ID or path`);
+    }
+  }
 
-  protected prepareSearchUrl(
-    _page: Page,
+  protected async prepareSearchUrl(
+    page: Page,
     filters: SearchFilters,
-    _signal?: AbortSignal
-  ): string | Promise<string> {
-    return this.buildSearchUrl(filters);
+    signal?: AbortSignal
+  ): Promise<string> {
+    const { category, attributes } = filters;
+    const location = filters.location?.trim() as LocationId | undefined;
+
+    const url = new URL(
+      this.buildSearchUrl({ ...filters, location: location || undefined, category: undefined })
+    );
+    if (category) {
+      const state = await getCachedOlxCategoryState(
+        this.domainConfig.domain,
+        () => fetchOlxCategoryState(this.domainConfig.domain, page.request),
+        signal
+      );
+      const selectedCategory = resolveOlxCategory(state, category);
+      if (!selectedCategory) {
+        throw new NonRetryableError(
+          `Unknown or ambiguous ${this.domainConfig.domain} category "${category}"`
+        );
+      }
+
+      const { pathPrefix, searchPath } = this.domainConfig.urlPatterns;
+      const listingPath = searchPath();
+      const suffix = location
+        ? url.pathname.slice(pathPrefix.length)
+        : url.pathname.slice(listingPath.length - 1);
+      url.pathname = `${pathPrefix}/${encodeCategoryPath(selectedCategory.path)}${suffix}`;
+
+      const definitions = categoryFiltersFromState(state, selectedCategory.id);
+      applyOlxSearchFilters(url, filters, definitions);
+      if (attributes) applyOlxCategoryFilters(url, attributes, definitions);
+    } else {
+      applyOlxSearchFilters(url, filters);
+    }
+
+    if (filters.shippingOnly) {
+      url.searchParams.set('courier', '1');
+    }
+    return url.href;
   }
 
   protected searchListingPredicate(
-    _filters: SearchFilters
+    filters: SearchFilters
   ): ((listing: Listing) => boolean) | undefined {
-    return undefined;
+    return createOlxListingPredicate(filters);
   }
 
   protected buildSearchUrl(filters: SearchFilters): string {
@@ -169,16 +245,20 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     return url.toString();
   }
 
-  protected readListingMetadataByUrl(
-    _response: Response | null,
-    _mode: ListingMetadataMode,
-    _options?: ListingDetailsOptions
+  protected async readListingMetadataByUrl(
+    response: Response | null,
+    mode: ListingMetadataMode,
+    options: ListingDetailsOptions = {}
   ): Promise<ReadonlyMap<string, ListingMetadataMatch>> {
-    return Promise.resolve(new Map());
+    if (!response) return new Map();
+    const html = await response.text().catch(() => undefined);
+    return html
+      ? extractListingMetadataByUrl(html, this.domainConfig.domain, options.includeSellerInfo, mode)
+      : new Map();
   }
 
-  protected allowsListingNavigation(_url: URL): boolean {
-    return true;
+  protected allowsListingNavigation(url: URL): boolean {
+    return url.origin === this.domainConfig.baseUrl && !url.username && !url.password;
   }
 
   private async waitForSearchResults(page: Page): Promise<void> {
