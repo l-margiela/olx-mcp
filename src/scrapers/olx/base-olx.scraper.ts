@@ -1,9 +1,10 @@
-import { Browser, Page } from 'playwright';
+import { Browser, Page, Response } from 'playwright';
 import { NonRetryableError, PlaywrightScraper } from '../base/scraper.interface.js';
 import {
   SearchFilters,
   SearchResult,
   Listing,
+  ListingMetadata,
   Result,
   createResult,
   createError,
@@ -20,11 +21,22 @@ import {
   extractLocationText,
 } from './dom-extractors.js';
 
+interface ListingDetailTarget {
+  readonly url: string;
+  readonly expectedId?: string;
+}
+
+export interface ListingMetadataMatch {
+  readonly metadata: ListingMetadata;
+  readonly canonical?: ListingDetailTarget;
+}
+
 export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, SearchResult> {
   private static readonly URL_CACHE_LIMIT = 2000;
+  private static readonly LISTING_ID_PATTERN = /ID([A-Za-z0-9]+)\.html(?=$|[?#])/;
 
   protected readonly domainConfig: DomainConfig;
-  private readonly urlCache = new Map<string, string>(); // Maps listing ID to full URL
+  private readonly urlCache = new Map<string, ListingDetailTarget>();
 
   constructor(domain: OlxDomain, browser: Browser) {
     const domainConfig = getDomainConfig(domain);
@@ -59,9 +71,9 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   private async performSearch(filters: SearchFilters, signal?: AbortSignal): Promise<SearchResult> {
     return await this.withPage(async page => {
-      const searchUrl = this.buildSearchUrl(filters);
+      const searchUrl = await this.prepareSearchUrl(page, filters, signal);
 
-      await page.goto(searchUrl, { waitUntil: 'networkidle' });
+      const response = await page.goto(searchUrl, { waitUntil: 'networkidle' });
       await this.waitForSearchResults(page);
 
       if (signal?.aborted) {
@@ -69,7 +81,12 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       }
 
       const currentPage = filters.page || 1;
-      const { listings, cardCount } = await this.extractListings(page, filters.limit);
+      const { listings, cardCount } = await this.extractListings(
+        page,
+        response,
+        filters.limit,
+        this.searchListingPredicate(filters)
+      );
       const pagination = await this.extractPaginationInfo(page, currentPage, cardCount);
 
       // The card selector going stale yields no cards at all, so extractListings
@@ -94,6 +111,20 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         ...pagination,
       };
     }, signal);
+  }
+
+  protected prepareSearchUrl(
+    _page: Page,
+    filters: SearchFilters,
+    _signal?: AbortSignal
+  ): string | Promise<string> {
+    return this.buildSearchUrl(filters);
+  }
+
+  protected searchListingPredicate(
+    _filters: SearchFilters
+  ): ((listing: Listing) => boolean) | undefined {
+    return undefined;
   }
 
   protected buildSearchUrl(filters: SearchFilters): string {
@@ -136,6 +167,17 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     return url.toString();
   }
 
+  protected readListingMetadataByUrl(
+    _response: Response | null,
+    _options?: ListingDetailsOptions
+  ): Promise<ReadonlyMap<string, ListingMetadataMatch>> {
+    return Promise.resolve(new Map());
+  }
+
+  protected allowsListingNavigation(_url: URL): boolean {
+    return true;
+  }
+
   private async waitForSearchResults(page: Page): Promise<void> {
     // Racing this against an empty-state selector left the losing wait pending
     // and rejecting unobserved. Cards never appearing is not an error here —
@@ -147,13 +189,15 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   private async extractListings(
     page: Page,
-    limit?: number
+    response: Response | null,
+    limit?: number,
+    matches?: (listing: Listing) => boolean
   ): Promise<{ listings: Listing[]; cardCount: number }> {
     const { listingCard, title, price, location, image, link } = this.domainConfig.selectors.search;
 
     // One round-trip for the whole page. Reading each field per card over
     // separate $eval calls cost ~5 calls x ~50 cards of browser IPC per search.
-    const cards = await page.$$eval(
+    const cardResult = page.$$eval(
       listingCard,
       (elements, selectors) =>
         elements.map(card => {
@@ -200,15 +244,20 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         }),
       { title, price, location, image, link }
     );
+    const [cards, metadataByUrl] = await Promise.all([
+      cardResult,
+      this.readListingMetadataByUrl(response),
+    ]);
 
     const listings: Listing[] = [];
+    let parsedCard = false;
     for (const card of cards) {
       // A listing without these two is not addressable, so it cannot be returned.
       if (!card.title || !card.relativeUrl) continue;
 
-      let url: string;
+      let url: URL;
       try {
-        url = new URL(card.relativeUrl, this.domainConfig.baseUrl).toString();
+        url = new URL(card.relativeUrl, this.domainConfig.baseUrl);
       } catch {
         // One unparseable href (ad slots inject odd ones) must not sink the
         // whole page of results.
@@ -216,24 +265,30 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       }
 
       const id = this.extractListingId(card.relativeUrl);
-      this.rememberUrl(id, url);
-
-      listings.push({
+      parsedCard = true;
+      const match = metadataByUrl.get(`${url.origin}${url.pathname}`);
+      const listing: Listing = {
         id,
         title: card.title,
         price: card.price || undefined,
         location: card.location || undefined,
         imageUrl: card.imageUrl || undefined,
-        url,
-      });
+        url: url.href,
+        ...match?.metadata,
+      };
+      if (matches && !matches(listing)) continue;
+
+      const target =
+        match?.canonical ?? (this.allowsListingNavigation(url) ? { url: url.href } : undefined);
+      if (target) this.rememberUrl(id, target);
+      listings.push(listing);
 
       if (limit !== undefined && listings.length >= limit) break;
     }
 
-    // Cards on the page but none parsed means the per-field selectors no longer
-    // match. Returning [] would be indistinguishable from a search that
-    // genuinely found nothing, which is how stale selectors ship unnoticed.
-    if (cards.length > 0 && listings.length === 0) {
+    // Track parsing independently of local filters so an empty filtered page
+    // remains distinct from stale selectors.
+    if (cards.length > 0 && !parsedCard) {
       throw new NonRetryableError(
         `Found ${cards.length} listing cards on ${this.domainConfig.domain} but extracted none — ` +
           `the "${title}" or "${link}" selector is likely stale.`
@@ -244,12 +299,12 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
   }
 
   /** Bounded so a long-lived server cannot accumulate every URL it has seen. */
-  private rememberUrl(id: ListingId, url: string): void {
+  private rememberUrl(id: ListingId, target: ListingDetailTarget): void {
     if (this.urlCache.size >= BaseOlxScraper.URL_CACHE_LIMIT) {
       const oldest = this.urlCache.keys().next();
       if (!oldest.done) this.urlCache.delete(oldest.value);
     }
-    this.urlCache.set(id, url);
+    this.urlCache.set(id, target);
   }
 
   private async extractPaginationInfo(page: Page, currentPage: number, cardCount: number) {
@@ -282,7 +337,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   /** Every domain encodes the id the same way: .../slug-ID<id>.html */
   protected extractListingId(url: string): ListingId {
-    const match = url.match(/ID([A-Za-z0-9]+)\.html/);
+    const match = url.match(BaseOlxScraper.LISTING_ID_PATTERN);
     if (match?.[1]) return match[1] as ListingId;
 
     // No id in the href (promoted and redirect cards). Derive one from the URL
@@ -319,9 +374,9 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       let finalUrl = '';
 
       // First check if we have the URL cached from a previous search
-      const cachedUrl = this.urlCache.get(listingId);
-      if (cachedUrl) {
-        finalUrl = cachedUrl;
+      const cachedTarget = this.urlCache.get(listingId);
+      if (cachedTarget) {
+        finalUrl = cachedTarget.url;
       } else {
         // If not cached, try to find the listing through search
         finalUrl = await this.findListingUrl(listingId, page);
@@ -334,10 +389,20 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       }
 
       // Navigate to the listing page
-      await page.goto(finalUrl, { waitUntil: 'networkidle' });
+      const response = await page.goto(finalUrl, { waitUntil: 'networkidle' });
 
       if (signal?.aborted) {
         throw new Error('Operation cancelled');
+      }
+
+      const detailUrl = new URL(page.url());
+      const resolvedId = detailUrl.pathname.match(BaseOlxScraper.LISTING_ID_PATTERN)?.[1];
+      const expectedId = cachedTarget?.expectedId;
+      if (
+        expectedId !== undefined &&
+        (resolvedId !== expectedId || detailUrl.origin !== this.domainConfig.baseUrl)
+      ) {
+        throw new NonRetryableError(`Could not verify the OLX listing for ID ${listingId}`);
       }
 
       const detail = this.domainConfig.selectors.detail;
@@ -345,25 +410,36 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       // normalization happens once here so the branches below stay uniform.
       const includeImages = options.includeImages ?? true;
       const includeSellerInfo = options.includeSellerInfo ?? true;
-      const [title, price, description, location, images, seller] = await Promise.all([
-        readText(page, detail.title),
-        // Read through the extractor rather than readOptionalText: the price
-        // container also holds a sibling negotiable badge ("Negociável", "do
-        // negocjacji") that textContent would glue onto the amount.
-        page.$eval(detail.price, extractDetailPriceText).catch(() => ''),
-        // Read through the extractor rather than readOptionalText: the
-        // description container opens with a localised heading that the
-        // container's own textContent would prepend to every description.
-        page.$eval(detail.description, extractDescriptionText).catch(() => ''),
-        // Same label-leak problem as the description: the map section opens
-        // with a localised "Localização" heading that textContent would
-        // prepend to the address.
-        page.$eval(detail.location, extractLocationText).catch(() => ''),
-        includeImages
-          ? page.$$eval(detail.images, extractGalleryImages).catch(() => [] as string[])
-          : Promise.resolve([] as string[]),
-        includeSellerInfo ? this.extractSellerInfo(page) : Promise.resolve(undefined),
-      ]);
+      const [title, price, description, location, images, seller, metadataByUrl] =
+        await Promise.all([
+          readText(page, detail.title),
+          // Read through the extractor rather than readOptionalText: the price
+          // container also holds a sibling negotiable badge ("Negociável", "do
+          // negocjacji") that textContent would glue onto the amount.
+          page.$eval(detail.price, extractDetailPriceText).catch(() => ''),
+          // Read through the extractor rather than readOptionalText: the
+          // description container opens with a localised heading that the
+          // container's own textContent would prepend to every description.
+          page.$eval(detail.description, extractDescriptionText).catch(() => ''),
+          // Same label-leak problem as the description: the map section opens
+          // with a localised "Localização" heading that textContent would
+          // prepend to the address.
+          page.$eval(detail.location, extractLocationText).catch(() => ''),
+          includeImages
+            ? page.$$eval(detail.images, extractGalleryImages).catch(() => [] as string[])
+            : Promise.resolve([] as string[]),
+          includeSellerInfo ? this.extractSellerInfo(page) : Promise.resolve(undefined),
+          this.readListingMetadataByUrl(response, options),
+        ]);
+      // Cards without an embedded ID use a cached link to reach the actual ad.
+      const followsCachedLink =
+        cachedTarget !== undefined &&
+        !BaseOlxScraper.LISTING_ID_PATTERN.test(cachedTarget.url) &&
+        detailUrl.origin === this.domainConfig.baseUrl;
+      const metadata =
+        resolvedId === (expectedId ?? listingId) || followsCachedLink
+          ? metadataByUrl.get(`${detailUrl.origin}${detailUrl.pathname}`)?.metadata
+          : undefined;
 
       return {
         id: listingId,
@@ -378,6 +454,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         images: includeImages && images.length > 0 ? images : undefined,
         url: finalUrl,
         seller,
+        ...metadata,
       };
     }, signal);
   }
@@ -403,13 +480,21 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         .$$eval(
           `${this.domainConfig.selectors.search.listingCard} a[href]`,
           (anchors, needle) =>
-            anchors.map(a => a.getAttribute('href') || '').find(h => h.includes(needle)) || '',
+            anchors
+              .map(a => a.getAttribute('href') || '')
+              .find(h => h.includes(`${needle}.html`)) || '',
           `ID${listingId}`
         )
         .catch(() => '');
 
       if (href) {
-        return new URL(href, this.domainConfig.baseUrl).toString();
+        const url = new URL(href, this.domainConfig.baseUrl);
+        if (
+          this.allowsListingNavigation(url) &&
+          url.pathname.match(BaseOlxScraper.LISTING_ID_PATTERN)?.[1] === listingId
+        ) {
+          return url.href;
+        }
       }
     } catch {
       // Fall through: an unreachable search page just means no URL was found.

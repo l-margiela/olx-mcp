@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Browser } from 'playwright';
 
 import { OLXPLScraper } from './olx-pl.scraper.js';
@@ -63,6 +63,7 @@ describe('OLXPLScraper', () => {
       const filters = createMockSearchFilters({
         domain: 'olx.pl',
         query: 'telefon',
+        category: undefined,
         location: 'warszawa',
       });
 
@@ -86,6 +87,7 @@ describe('OLXPLScraper', () => {
       const filters = createMockSearchFilters({
         domain: 'olx.pl',
         query: 'nieistniejący-przedmiot',
+        category: undefined,
       });
 
       const result = await scraper.scrape(filters);
@@ -204,6 +206,7 @@ describe('OLXPLScraper', () => {
       const mockPage = {
         goto: () => Promise.reject(new Error('Network error')),
         close: () => Promise.resolve(),
+        setDefaultTimeout: vi.fn(),
         $: () => Promise.resolve(null),
         $$: () => Promise.resolve([]),
         waitForSelector: () => Promise.reject(new Error('Timeout')),
@@ -215,12 +218,12 @@ describe('OLXPLScraper', () => {
       } as any;
 
       const testScraper = new OLXPLScraper(mockBrowser);
-      const filters = createMockSearchFilters({ domain: 'olx.pl' });
+      const filters = createMockSearchFilters({ domain: 'olx.pl', category: undefined });
 
       const result = await testScraper.scrape(filters);
 
       assertIsError(result);
-      expect(result.error).toBeInstanceOf(Error);
+      expect(result.error.message).toBe('Network error');
     });
 
     it('should handle missing listing gracefully', async () => {

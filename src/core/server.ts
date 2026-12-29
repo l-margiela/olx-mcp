@@ -6,6 +6,7 @@ import { chromium, Browser } from 'playwright';
 import { ToolRegistry } from './tool-registry.js';
 import { SearchListingsTool } from '../tools/search/search-listings.tool.js';
 import { GetListingDetailsTool } from '../tools/listing/get-listing-details.tool.js';
+import { GetCategoryFiltersTool } from '../tools/category/get-category-filters.tool.js';
 import { OlxScraperFactory } from '../scrapers/olx/scraper.factory.js';
 
 export interface ServerConfig {
@@ -57,7 +58,8 @@ export class OLXMCPServer {
     // Register tools
     this.registry
       .register(new SearchListingsTool(this.scraperFactory))
-      .register(new GetListingDetailsTool(this.scraperFactory));
+      .register(new GetListingDetailsTool(this.scraperFactory))
+      .register(new GetCategoryFiltersTool());
   }
 
   private setupHandlers(): void {

@@ -9,7 +9,7 @@ import { OlxScraperFactory } from '../../scrapers/olx/scraper.factory.js';
 export class GetListingDetailsTool extends BaseTool<GetListingDetailsArgs, Listing> {
   readonly name = 'getListingDetails';
   readonly description =
-    'Get detailed information about a specific OLX listing from any supported domain (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua) including description, seller info, and images';
+    'Get detailed information about a specific OLX listing from any supported domain (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua) including description, seller info, images, and OLX shipping availability (olx.pl)';
   readonly inputSchema = GetListingDetailsArgsSchema;
 
   constructor(private readonly scraperFactory: OlxScraperFactory) {

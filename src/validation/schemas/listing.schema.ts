@@ -1,16 +1,50 @@
 import { z } from 'zod';
+import { OLX_SEARCH_CONDITIONS } from '../../core/types.js';
+
+const olxPolandFilterFields = {
+  photosOnly: z.boolean().optional().describe('Only show listings with photos on olx.pl'),
+  condition: z.enum(OLX_SEARCH_CONDITIONS).optional().describe('Item condition on olx.pl'),
+  sellerType: z.enum(['private', 'business']).optional().describe('Seller type on olx.pl'),
+  distance: z.number().int().positive().optional().describe('Radius in km around a Polish city'),
+  postedWithin: z
+    .number()
+    .finite()
+    .positive()
+    .optional()
+    .describe('Maximum hours since creation. Filters the fetched olx.pl page before limit.'),
+  negotiableOnly: z
+    .boolean()
+    .optional()
+    .describe('Only negotiable prices. Filters the fetched olx.pl page before limit.'),
+  excludePromoted: z
+    .boolean()
+    .optional()
+    .describe('Exclude promoted listings. Filters the fetched olx.pl page before limit.'),
+  attributes: z
+    .record(z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]))
+    .optional()
+    .describe(
+      'Category-specific olx.pl filters. Use exact keys and values from getCategoryFilters.'
+    ),
+};
+
+const olxPolandFilterKeys = Object.keys(
+  olxPolandFilterFields
+) as (keyof typeof olxPolandFilterFields)[];
 
 export const SearchListingsArgsSchema = z
   .object({
     domain: z.enum(['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua']),
     query: z.string().min(1).max(100).optional(),
-    category: z.string().optional(),
+    category: z.string().optional().describe('On olx.pl, use a category ID or path'),
     location: z.string().optional(),
     minPrice: z.number().min(0).optional(),
     maxPrice: z.number().min(0).optional(),
     page: z.number().min(1).default(1),
     limit: z.number().min(1).max(50).default(20),
     sortBy: z.enum(['relevance', 'date', 'price-asc', 'price-desc']).default('relevance'),
+    shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping on olx.pl'),
+    ...olxPolandFilterFields,
   })
   .refine(data => !data.maxPrice || !data.minPrice || data.maxPrice >= data.minPrice, {
     message: 'Max price must be greater than or equal to min price',
@@ -19,6 +53,21 @@ export const SearchListingsArgsSchema = z
   .refine(data => data.query || data.category || data.location, {
     message: 'At least one of query, category, or location must be provided',
     path: ['query'],
+  })
+  .superRefine((data, ctx) => {
+    if (data.domain !== 'olx.pl') {
+      for (const key of olxPolandFilterKeys) {
+        if (data[key] !== undefined) {
+          ctx.addIssue({ code: 'custom', path: [key], message: 'Only available on olx.pl' });
+        }
+      }
+    }
+    if (data.distance !== undefined && !data.location?.trim()) {
+      ctx.addIssue({ code: 'custom', path: ['distance'], message: 'Requires a location' });
+    }
+    if (data.attributes && Object.keys(data.attributes).length > 0 && !data.category?.trim()) {
+      ctx.addIssue({ code: 'custom', path: ['attributes'], message: 'Requires a category' });
+    }
   });
 
 export type SearchListingsArgs = z.infer<typeof SearchListingsArgsSchema>;
@@ -69,6 +118,31 @@ export const ListingSchema = z.object({
   url: z.string().url(),
   publishedAt: z.date().optional(),
   description: z.string().optional(),
+  hasShipping: z.boolean().optional(),
+  priceValue: z.number().finite().nonnegative().optional(),
+  currency: z.string().optional(),
+  negotiable: z.boolean().optional(),
+  condition: z.string().optional(),
+  createdAt: z.date().optional(),
+  refreshedAt: z.date().optional(),
+  expiresAt: z.date().optional(),
+  isBusiness: z.boolean().optional(),
+  isPromoted: z.boolean().optional(),
+  sellerMemberSince: z.date().optional(),
+  sellerLastSeen: z.date().optional(),
+  sellerPaidDelivery: z.boolean().optional(),
+  shippingBasePrice: z.number().finite().nonnegative().optional(),
+  photoCount: z.number().int().nonnegative().optional(),
+  attributes: z
+    .array(
+      z.object({
+        key: z.string(),
+        value: z.union([z.string(), z.array(z.string())]),
+        label: z.string().optional(),
+        valueLabel: z.string().optional(),
+      })
+    )
+    .optional(),
   seller: z
     .object({
       name: z.string().optional(),

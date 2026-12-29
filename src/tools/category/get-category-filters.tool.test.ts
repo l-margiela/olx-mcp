@@ -1,0 +1,214 @@
+import { request, type APIRequestContext } from 'playwright';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  categoryFiltersFromState,
+  resolveOlxCategory,
+} from '../../scrapers/olx/category-filters.js';
+import { GetCategoryFiltersTool } from './get-category-filters.tool.js';
+
+vi.mock('playwright', () => ({ request: { newContext: vi.fn() } }));
+
+const category = {
+  id: 1197,
+  path: 'elektronika/komputery/komputery-stacjonarne',
+  name: 'Komputery stacjonarne',
+};
+const expectedCategory = { ...category, id: '1197' };
+
+const state = {
+  categories: {
+    list: {
+      [category.id]: category,
+      4: { id: 4, path: 'praca', name: 'Praca' },
+      10: { id: 10, path: 'zwierzeta/pozostale', name: 'Pozostałe' },
+      20: { id: 20, path: 'elektronika/pozostale', name: 'Pozostałe' },
+    },
+  },
+  listing: {
+    listing: { categoryId: 1197 },
+    filters: {
+      data: {
+        filter_enum_brand: [
+          {
+            type: 'select',
+            label: 'Producent',
+            values: [{ label: 'Inny', value: 'other' }],
+            options: [{ categories: [10] }],
+          },
+          {
+            type: 'select',
+            label: 'Marka',
+            unit: null,
+            values: [{ label: 'Apple', value: 'apple', icon: null }],
+            options: [{ categories: [1197] }],
+          },
+        ],
+        filter_float_price: [
+          {
+            type: 'price',
+            label: 'Cena',
+            unit: 'zł',
+            values: [],
+            options: [
+              { categories: [1197], ranges: [50, 100], constraints: { type: 'float' } },
+              { categories: [10], ranges: [5, 10], constraints: { type: 'float' } },
+            ],
+          },
+        ],
+        filter_bool_manager: [
+          {
+            type: 'checkbox',
+            label: 'Kadra kierownicza',
+            values: [],
+            options: [{ categories: [4] }],
+          },
+        ],
+        owner_type: [
+          { type: 'select', label: 'Prywatnie czy jako firma', options: [{ categories: [1197] }] },
+        ],
+      },
+    },
+  },
+};
+
+const emptyEnumFilters = {
+  filter_enum_vin: [{ type: 'input', label: 'VIN', values: [], options: [{ categories: [84] }] }],
+  filter_enum_compatibility_list: [
+    {
+      type: 'dynamicmultichoice',
+      label: 'Lista kompatybilności',
+      values: [],
+      options: [{ categories: [84] }],
+    },
+  ],
+};
+
+const stateHtml = (value: unknown) =>
+  `<script id="olx-init-config">\nwindow.__PRERENDERED_STATE__ = ${JSON.stringify(JSON.stringify(value))};\n</script>`;
+
+const mockRequest = (html = stateHtml(state), status = 200) => {
+  const dispose = vi.fn().mockResolvedValue(undefined);
+  const close = vi.fn().mockResolvedValue(undefined);
+  const get = vi.fn().mockResolvedValue({
+    ok: () => status === 200,
+    status: () => status,
+    text: async () => html,
+    dispose,
+  });
+  const newContext = vi.mocked(request.newContext);
+  newContext.mockResolvedValueOnce({ get, dispose: close } as unknown as APIRequestContext);
+  return { newContext, get, close, dispose };
+};
+
+describe('OLX category catalog', () => {
+  it('resolves known IDs, full slug paths and unique short slugs', () => {
+    for (const reference of ['1197', `/${category.path}/`, 'komputery-stacjonarne']) {
+      expect(resolveOlxCategory(state, reference)).toEqual(expectedCategory);
+    }
+    expect(resolveOlxCategory(state, 'pozostale')).toBeUndefined();
+    expect(resolveOlxCategory(state, '99999')).toBeUndefined();
+    expect(resolveOlxCategory(state, 'elektronika/../praca')).toBeUndefined();
+  });
+
+  it('selects definitions and options for the requested category', () => {
+    expect(categoryFiltersFromState(state)).toEqual([
+      {
+        key: 'filter_enum_brand',
+        label: 'Marka',
+        type: 'select',
+        values: [{ label: 'Apple', value: 'apple' }],
+      },
+      {
+        key: 'filter_float_price',
+        label: 'Cena',
+        type: 'price',
+        values: [],
+        unit: 'zł',
+        numericType: 'float',
+        ranges: [50, 100],
+      },
+    ]);
+    expect(categoryFiltersFromState(state, '4')).toEqual([
+      {
+        key: 'filter_bool_manager',
+        label: 'Kadra kierownicza',
+        type: 'checkbox',
+        values: [{ label: 'Kadra kierownicza', value: '1' }],
+      },
+    ]);
+    expect(categoryFiltersFromState(state, '20')).toEqual([]);
+    expect(categoryFiltersFromState(undefined)).toEqual([]);
+  });
+
+  it('omits enum filters without selectable values', () => {
+    const listing = { filters: { data: emptyEnumFilters } };
+    expect(categoryFiltersFromState({ listing }, '84')).toEqual([]);
+  });
+});
+
+describe('GetCategoryFiltersTool', () => {
+  it('loads the catalog from the fixed listing URL and closes the request context', async () => {
+    const { get, close, dispose } = mockRequest();
+    const tool = new GetCategoryFiltersTool();
+
+    await expect(tool.execute({ domain: 'olx.pl', category: '1197' })).resolves.toEqual({
+      success: true,
+      data: {
+        domain: 'olx.pl',
+        category: expectedCategory,
+        filters: categoryFiltersFromState(state),
+      },
+    });
+    expect(get).toHaveBeenCalledWith('https://www.olx.pl/oferty/', {
+      maxRedirects: 0,
+      timeout: 15_000,
+    });
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    'https://outside.example/path',
+    '//outside.example/path',
+    'praca?param=1',
+    '%2e%2e/praca',
+  ])('rejects invalid category references before fetching (%s)', async category => {
+    const { newContext } = mockRequest();
+    const tool = new GetCategoryFiltersTool();
+    await expect(tool.execute({ domain: 'olx.pl', category })).resolves.toMatchObject({
+      success: false,
+    });
+    expect(newContext).not.toHaveBeenCalled();
+  });
+
+  it('rejects unsupported portals before fetching', async () => {
+    const { newContext } = mockRequest();
+    const tool = new GetCategoryFiltersTool();
+    expect(tool.inputSchema.safeParse({ domain: 'olx.pt', category: '1197' }).success).toBe(false);
+    expect(newContext).not.toHaveBeenCalled();
+  });
+
+  it('reports an unknown category and closes the request context', async () => {
+    const { close } = mockRequest();
+    const tool = new GetCategoryFiltersTool();
+    await expect(tool.execute({ domain: 'olx.pl', category: '99999' })).resolves.toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('category not found') },
+    });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { html: '', status: 200, message: 'OLX category filter data is unavailable' },
+    { html: '', status: 403, message: 'Could not load OLX category filters (HTTP 403)' },
+  ])('reports unavailable catalog data ($status)', async ({ html, status, message }) => {
+    const { close, dispose } = mockRequest(html, status);
+    const tool = new GetCategoryFiltersTool();
+    await expect(tool.execute({ domain: 'olx.pl', category: '1197' })).resolves.toMatchObject({
+      success: false,
+      error: { message },
+    });
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  });
+});
