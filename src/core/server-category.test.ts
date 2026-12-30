@@ -30,6 +30,11 @@ it('advertises category filter discovery with read-only annotations and idiomati
       'getListingDetails',
       'getCategoryFilters',
     ]);
+    expect(tools.map(tool => tool.title)).toEqual([
+      'Search OLX Listings',
+      'Get OLX Listing Details',
+      'Get OLX Category Filters',
+    ]);
     for (const tool of tools) {
       expect(tool.annotations).toEqual({
         readOnlyHint: true,
@@ -102,10 +107,124 @@ it('reports unhealthy when Chromium disconnects and auto-relaunches on the next 
     // Calling a tool triggers browser relaunch before execution.
     await client.callTool({ name: 'searchListings', arguments: { domain: 'olx.pl' } });
     expect(chromium.launch).toHaveBeenCalledTimes(2);
+    expect(firstBrowser.close).toHaveBeenCalledTimes(1);
     expect(server.isHealthy()).toBe(true);
   } finally {
     await client.close();
     await server.getServer().close();
+    await server.cleanup();
+  }
+});
+
+it('coalesces concurrent browser relaunches without launching duplicate Chromium processes', async () => {
+  let firstConnected = true;
+  const firstBrowser = {
+    isConnected: vi.fn(() => firstConnected),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as Browser;
+  const secondBrowser = {
+    isConnected: vi.fn().mockReturnValue(true),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as Browser;
+
+  let resolveRelaunch: ((browser: Browser) => void) | undefined;
+  const relaunchDeferred = new Promise<Browser>(resolve => {
+    resolveRelaunch = resolve;
+  });
+
+  vi.mocked(chromium.launch)
+    .mockResolvedValueOnce(firstBrowser)
+    .mockImplementationOnce(() => relaunchDeferred);
+
+  const server = new OLXMCPServer({ name: 'olx-mcp-test', version: '1.0.0', maxConcurrency: 4 });
+  const client1 = new Client({ name: 'c1', version: '1.0.0' });
+  const client2 = new Client({ name: 'c2', version: '1.0.0' });
+  const [ct1, st1] = InMemoryTransport.createLinkedPair();
+  const [ct2, st2] = InMemoryTransport.createLinkedPair();
+  const p1 = server.createProtocolServer();
+  const p2 = server.createProtocolServer();
+
+  await server.initialize();
+  try {
+    await Promise.all([
+      p1.connect(st1),
+      p2.connect(st2),
+      client1.connect(ct1),
+      client2.connect(ct2),
+    ]);
+
+    firstConnected = false;
+    const call1 = client1.callTool({ name: 'searchListings', arguments: { domain: 'olx.pl' } });
+    const call2 = client2.callTool({ name: 'searchListings', arguments: { domain: 'olx.pl' } });
+
+    await new Promise(resolve => setTimeout(resolve, 20));
+    resolveRelaunch?.(secondBrowser);
+
+    await Promise.all([call1, call2]);
+    expect(chromium.launch).toHaveBeenCalledTimes(2);
+    expect(firstBrowser.close).toHaveBeenCalledTimes(1);
+    expect(server.isHealthy()).toBe(true);
+  } finally {
+    await Promise.all([client1.close(), client2.close(), p1.close(), p2.close()]);
+    await server.cleanup();
+  }
+});
+
+it('closes a newly launched browser if cleanup() runs while initialize() is in flight', async () => {
+  const lateBrowser = {
+    isConnected: vi.fn().mockReturnValue(true),
+    close: vi.fn().mockResolvedValue(undefined),
+  } as unknown as Browser;
+
+  let resolveLaunch: ((browser: Browser) => void) | undefined;
+  const launchDeferred = new Promise<Browser>(resolve => {
+    resolveLaunch = resolve;
+  });
+  vi.mocked(chromium.launch).mockImplementationOnce(() => launchDeferred);
+
+  const server = new OLXMCPServer({ name: 'olx-mcp-test', version: '1.0.0' });
+  const initPromise = server.initialize();
+  const cleanupPromise = server.cleanup();
+
+  resolveLaunch?.(lateBrowser);
+
+  await expect(initPromise).rejects.toThrow(/shutting down/);
+  await cleanupPromise;
+  expect(lateBrowser.close).toHaveBeenCalledTimes(1);
+  expect(server.isHealthy()).toBe(false);
+});
+
+it('auto-recovers in the background when Chromium emits disconnected while idle', async () => {
+  let onDisconnected: (() => void) | undefined;
+  let firstConnected = true;
+  const firstBrowser = {
+    isConnected: vi.fn(() => firstConnected),
+    close: vi.fn().mockResolvedValue(undefined),
+    once: vi.fn((event: string, listener: () => void) => {
+      if (event === 'disconnected') onDisconnected = listener;
+    }),
+  } as unknown as Browser;
+  const secondBrowser = {
+    isConnected: vi.fn().mockReturnValue(true),
+    close: vi.fn().mockResolvedValue(undefined),
+    once: vi.fn(),
+  } as unknown as Browser;
+
+  vi.mocked(chromium.launch)
+    .mockResolvedValueOnce(firstBrowser)
+    .mockResolvedValueOnce(secondBrowser);
+
+  const server = new OLXMCPServer({ name: 'olx-mcp-test', version: '1.0.0' });
+  await server.initialize();
+  try {
+    expect(onDisconnected).toBeDefined();
+    firstConnected = false;
+    onDisconnected?.();
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(chromium.launch).toHaveBeenCalledTimes(2);
+    expect(server.isHealthy()).toBe(true);
+  } finally {
     await server.cleanup();
   }
 });

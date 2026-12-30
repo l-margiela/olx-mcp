@@ -38,10 +38,18 @@ export abstract class PlaywrightScraper<TQuery, TResult> implements IScraper<TQu
     }
     const page = await this.browser.newPage(newPageOptions);
 
-    // Close the page immediately on abort so in-flight navigations/waits stop
-    // instead of continuing as orphaned browser tabs after an HTTP client disconnects.
+    // Memoize close so abort and finally await the exact same page-close operation,
+    // ensuring in-flight navigations stop immediately and the page finishes closing before return.
+    let closePromise: Promise<void> | undefined;
+    const closePage = () => {
+      if (!closePromise) {
+        closePromise = page.close().catch(() => {});
+      }
+      return closePromise;
+    };
+
     const onAbort = () => {
-      void page.close().catch(() => {});
+      void closePage();
     };
     signal?.addEventListener?.('abort', onAbort, { once: true });
 
@@ -51,7 +59,11 @@ export abstract class PlaywrightScraper<TQuery, TResult> implements IScraper<TQu
       }
 
       page.setDefaultTimeout(this.config.timeout);
-      return await fn(page);
+      const result = await fn(page);
+      if (signal?.aborted) {
+        throw new NonRetryableError('Operation cancelled');
+      }
+      return result;
     } catch (error) {
       if (signal?.aborted) {
         throw new NonRetryableError('Operation cancelled');
@@ -59,7 +71,7 @@ export abstract class PlaywrightScraper<TQuery, TResult> implements IScraper<TQu
       throw error;
     } finally {
       signal?.removeEventListener?.('abort', onAbort);
-      await page.close().catch(() => {});
+      await closePage();
     }
   }
 

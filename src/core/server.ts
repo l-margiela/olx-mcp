@@ -32,10 +32,13 @@ const READ_ONLY_TOOL_ANNOTATIONS = {
 
 interface CachedToolListing {
   readonly name: string;
+  readonly title?: string | undefined;
   readonly description: string;
   readonly inputSchema: ReturnType<typeof zodToJsonSchema>;
   readonly annotations: typeof READ_ONLY_TOOL_ANNOTATIONS;
 }
+
+const AUTO_RELAUNCH_COOLDOWN_MS = 5_000;
 
 class ConcurrencyGate {
   private active = 0;
@@ -44,14 +47,20 @@ class ConcurrencyGate {
     reject: (error: Error) => void;
   }> = [];
 
-  constructor(private readonly limit: number) {}
+  constructor(private readonly limit: number) {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Error(`Invalid maxConcurrency "${limit}". Expected an integer >= 1.`);
+    }
+  }
 
   async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) {
       throw new Error('Operation cancelled');
     }
 
-    if (this.active >= this.limit) {
+    if (this.active < this.limit) {
+      this.active++;
+    } else {
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => {
           const index = this.queue.indexOf(entry);
@@ -70,13 +79,27 @@ class ConcurrencyGate {
       });
     }
 
-    this.active++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const next = this.queue.shift();
+      if (next) {
+        // Transfer the active slot directly to the next waiter so a concurrent
+        // caller cannot enter across microtasks and exceed `limit`.
+        next.resolve();
+      } else {
+        this.active--;
+      }
+    };
+
     try {
+      if (signal?.aborted) {
+        throw new Error('Operation cancelled');
+      }
       return await fn();
     } finally {
-      this.active--;
-      const next = this.queue.shift();
-      if (next) next.resolve();
+      release();
     }
   }
 }
@@ -87,9 +110,9 @@ export class OLXMCPServer {
   private readonly concurrencyGate: ConcurrencyGate;
   private browser?: Browser | undefined;
   private scraperFactory?: OlxScraperFactory | undefined;
-  private initPromise?: Promise<void> | undefined;
-  private relaunchPromise?: Promise<void> | undefined;
+  private launchPromise?: Promise<void> | undefined;
   private cachedTools?: CachedToolListing[] | undefined;
+  private lastAutoRelaunchAt = 0;
   private closing = false;
 
   constructor(private readonly config: ServerConfig) {
@@ -123,19 +146,43 @@ export class OLXMCPServer {
 
   /** Returns true when Chromium is launched and connected. */
   isHealthy(): boolean {
-    if (!this.browser || this.closing) return false;
-    return typeof this.browser.isConnected === 'function' ? this.browser.isConnected() : true;
+    if (this.closing || this.launchPromise) return false;
+    return this.isBrowserConnected();
   }
 
   async initialize(): Promise<void> {
-    if (this.browser) return;
-    if (this.initPromise) return this.initPromise;
-
     this.closing = false;
-    this.initPromise = this.launchAndRegister().finally(() => {
-      this.initPromise = undefined;
+    if (this.launchPromise) return this.launchPromise;
+    if (this.isBrowserConnected()) return;
+    return this.startLaunch();
+  }
+
+  private isBrowserConnected(): boolean {
+    if (!this.browser) return false;
+    return typeof this.browser.isConnected === 'function' ? this.browser.isConnected() : true;
+  }
+
+  private startLaunch(): Promise<void> {
+    if (this.launchPromise) return this.launchPromise;
+
+    const previousBrowser = this.browser;
+    this.browser = undefined;
+    this.scraperFactory?.clearCache();
+    this.scraperFactory = undefined;
+
+    const promise = (async () => {
+      if (previousBrowser) {
+        await previousBrowser.close?.().catch(() => {});
+      }
+      await this.launchAndRegister();
+    })().finally(() => {
+      if (this.launchPromise === promise) {
+        this.launchPromise = undefined;
+      }
     });
-    return this.initPromise;
+
+    this.launchPromise = promise;
+    return promise;
   }
 
   private async launchAndRegister(): Promise<void> {
@@ -152,17 +199,46 @@ export class OLXMCPServer {
       ],
     });
 
-    this.browser = browser;
-    this.scraperFactory = new OlxScraperFactory(browser);
+    if (!browser) {
+      throw new Error('Failed to launch Chromium browser');
+    }
+
+    if (this.closing) {
+      await browser.close?.().catch(() => {});
+      throw new Error('Server is shutting down');
+    }
+
+    const scraperFactory = new OlxScraperFactory(browser);
 
     this.registry.clear();
     this.registry
-      .register(new SearchListingsTool(this.scraperFactory))
-      .register(new GetListingDetailsTool(this.scraperFactory))
+      .register(new SearchListingsTool(scraperFactory))
+      .register(new GetListingDetailsTool(scraperFactory))
       .register(new GetCategoryFiltersTool());
 
-    this.cachedTools = this.registry.getAllTools().map(tool => ({
+    this.cachedTools = this.buildToolListings();
+    this.scraperFactory = scraperFactory;
+    this.browser = browser;
+
+    // Trigger background recovery if Chromium dies while idle so readiness probes (/health)
+    // can recover without waiting for an incoming tools/call.
+    if (typeof browser.once === 'function') {
+      browser.once('disconnected', () => {
+        if (this.closing || this.browser !== browser) return;
+        const now = Date.now();
+        if (now - this.lastAutoRelaunchAt < AUTO_RELAUNCH_COOLDOWN_MS) return;
+        this.lastAutoRelaunchAt = now;
+        void this.ensureBrowserHealthy().catch(error => {
+          console.error('Background Chromium relaunch failed:', error);
+        });
+      });
+    }
+  }
+
+  private buildToolListings(): CachedToolListing[] {
+    return this.registry.getAllTools().map(tool => ({
       name: tool.name,
+      ...(tool.title ? { title: tool.title } : {}),
       description: tool.description,
       inputSchema: zodToJsonSchema(tool.inputSchema),
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
@@ -173,40 +249,28 @@ export class OLXMCPServer {
     if (this.closing) {
       throw new Error('Server is shutting down');
     }
-    if (!this.browser) {
-      await this.initialize();
+    if (this.launchPromise) {
+      await this.launchPromise;
+      if (this.closing) {
+        throw new Error('Server is shutting down');
+      }
       return;
     }
-    if (typeof this.browser.isConnected === 'function' && !this.browser.isConnected()) {
-      if (!this.relaunchPromise) {
-        this.relaunchPromise = (async () => {
-          this.scraperFactory?.clearCache();
-          this.browser = undefined;
-          await this.launchAndRegister();
-        })().finally(() => {
-          this.relaunchPromise = undefined;
-        });
-      }
-      await this.relaunchPromise;
+    if (this.isBrowserConnected()) {
+      return;
     }
+    await this.startLaunch();
   }
 
   private setupHandlers(server: Server, requestSignal?: AbortSignal): void {
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools:
-        this.cachedTools ??
-        this.registry.getAllTools().map(tool => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: zodToJsonSchema(tool.inputSchema),
-          annotations: READ_ONLY_TOOL_ANNOTATIONS,
-        })),
+      tools: this.cachedTools ?? this.buildToolListings(),
     }));
 
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
 
-      if (this.browser && !this.registry.has(name)) {
+      if (this.isBrowserConnected() && !this.launchPromise && !this.registry.has(name)) {
         throw new McpError(ErrorCode.InvalidParams, `Tool not found: ${name}`);
       }
 
@@ -254,6 +318,10 @@ export class OLXMCPServer {
   async cleanup(): Promise<void> {
     this.closing = true;
     this.cachedTools = undefined;
+    const inFlight = this.launchPromise;
+    if (inFlight) {
+      await inFlight.catch(() => {});
+    }
     if (this.scraperFactory) {
       this.scraperFactory.clearCache();
       this.scraperFactory = undefined;
@@ -261,7 +329,7 @@ export class OLXMCPServer {
     if (this.browser) {
       const browser = this.browser;
       this.browser = undefined;
-      await browser.close().catch(() => {});
+      await browser.close?.().catch(() => {});
     }
   }
 

@@ -47,6 +47,7 @@ Options:
   --allow-any-host   Disable Host header validation (unsafe)     env: OLX_MCP_ALLOW_ANY_HOST
   --allowed-origins  Accepted CORS Origin headers (default none) env: OLX_MCP_ALLOWED_ORIGINS
   --auth-token       Require Authorization: Bearer <token>       env: OLX_MCP_AUTH_TOKEN
+                     (prefer OLX_MCP_AUTH_TOKEN; CLI flags are visible in ps)
   --max-concurrency  Max concurrent browser scrapes (default ${DEFAULT_MAX_CONCURRENCY})  env: OLX_MCP_MAX_CONCURRENCY
 
 STDIO is what Claude Desktop uses. Configure it in your claude_desktop_config.json:
@@ -83,16 +84,19 @@ async function main() {
     maxConcurrency: options.maxConcurrency,
   });
 
-  // Initialize the server (browser, scrapers, tools)
-  await server.initialize();
-
   let closeHttpServer: (() => Promise<void>) | undefined;
   let shuttingDown = false;
 
-  // Idempotent graceful shutdown shared across signals and fatal error handlers.
+  // Idempotent graceful shutdown registered before startup so SIGINT/SIGTERM during
+  // Chromium launch or HTTP bind cleanly tears down partially initialized resources.
   const shutdown = async (exitCode: number) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    const forceExitTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out; forcing exit.');
+      process.exit(exitCode || 1);
+    }, 10_000);
+    forceExitTimer.unref?.();
     try {
       await closeHttpServer?.();
     } catch (error) {
@@ -101,6 +105,7 @@ async function main() {
       await server.cleanup().catch(error => {
         console.error('Error cleaning up server:', error);
       });
+      clearTimeout(forceExitTimer);
       process.exit(exitCode);
     }
   };
@@ -117,6 +122,10 @@ async function main() {
   });
 
   try {
+    // Initialize the server (browser, scrapers, tools)
+    await server.initialize();
+    if (shuttingDown) return;
+
     if (options.transport === 'http') {
       if (!isLoopbackHost(options.host) && !options.authToken) {
         console.error(
@@ -139,6 +148,10 @@ async function main() {
         maxConcurrency: options.maxConcurrency,
         isHealthy: () => server.isHealthy(),
       });
+      if (shuttingDown) {
+        await http.close().catch(() => {});
+        return;
+      }
       closeHttpServer = http.close;
       const { address, port } = http.address;
       const shownHost = address.includes(':') ? `[${address}]` : address;
@@ -149,6 +162,7 @@ async function main() {
       console.error('OLX MCP Server started successfully'); // Log to stderr to avoid interfering with STDIO
     }
   } catch (error) {
+    if (shuttingDown) return;
     console.error('Failed to start server:', error);
     await shutdown(1);
   }

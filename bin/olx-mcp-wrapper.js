@@ -25,6 +25,12 @@ process.on('SIGTERM', () => {
   child.kill('SIGTERM');
 });
 
+// Exit cleanly on spawn errors (e.g., missing dist/index.js)
+child.on('error', error => {
+  console.error('Failed to start OLX MCP server:', error);
+  process.exit(1);
+});
+
 // Exit with same code as child (non-zero when terminated by signal)
 child.on('exit', (code, signal) => {
   if (signal) {

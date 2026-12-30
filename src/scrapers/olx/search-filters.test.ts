@@ -7,7 +7,7 @@ import {
   setupOLXScrapingMocks,
 } from '../../../tests/mocks/playwright.mock.js';
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
-import { clearOlxCategoryStateCache } from './category-filters.js';
+import { clearOlxCategoryStateCache, getCachedOlxCategoryState } from './category-filters.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
 import { OLXPTScraper } from './olx-pt.scraper.js';
 import { OlxScraperFactory } from './scraper.factory.js';
@@ -404,5 +404,54 @@ describe('OLX Poland filtered searches', () => {
     assertIsSuccess(result);
     const url = new URL(mockPage.goto.mock.calls[0]![0]);
     expect(url.pathname).toBe('/animais/peixes/cicl%C3%ADdeo/q-aquario/');
+  });
+
+  it('aborts waiting on a shared category catalog fetch without breaking in-flight callers or cache-clear isolation', async () => {
+    clearOlxCategoryStateCache();
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    const firstFetch = new Promise<unknown>(resolve => (resolveFirst = resolve));
+
+    const controller = new AbortController();
+    const abortedCaller = getCachedOlxCategoryState('olx.pl', () => firstFetch, controller.signal);
+    const healthyCaller = getCachedOlxCategoryState('olx.pl', () => firstFetch);
+
+    controller.abort(new Error('client gone'));
+    await expect(abortedCaller).rejects.toThrow(/client gone/);
+
+    // Clearing cache mid-flight prevents the old request from overwriting a newer fetch.
+    clearOlxCategoryStateCache('olx.pl');
+    const freshResult = getCachedOlxCategoryState('olx.pl', async () => ({ fresh: true }));
+    resolveFirst?.({ stale: true });
+
+    await expect(healthyCaller).resolves.toEqual({ stale: true });
+    await expect(freshResult).resolves.toEqual({ fresh: true });
+    await expect(
+      getCachedOlxCategoryState('olx.pl', async () => ({ unused: true }))
+    ).resolves.toEqual({ fresh: true });
+  });
+
+  it('fails with Operation cancelled and closes the page once when aborted during detail extraction', async () => {
+    // Prime the listing URL cache via a search so getListingDetails navigates directly.
+    const searchRes = await scraper.scrape({ ...search, query: 'telefon' });
+    assertIsSuccess(searchRes);
+    const cachedId = searchRes.data.listings[0]!.id;
+    const cachedUrl = searchRes.data.listings[0]!.url;
+
+    mockPage.close.mockClear();
+    const controller = new AbortController();
+    mockPage.url.mockReturnValue(cachedUrl);
+    mockPage.$eval.mockImplementation(async () => {
+      controller.abort();
+      throw new Error('Target page closed');
+    });
+
+    const result = await scraper.getListingDetails(cachedId, controller.signal, {
+      includeImages: false,
+      includeSellerInfo: false,
+    });
+
+    assertIsError(result);
+    expect(result.error.message).toBe('Operation cancelled');
+    expect(mockPage.close).toHaveBeenCalledTimes(1);
   });
 });

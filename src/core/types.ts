@@ -12,6 +12,7 @@ export type OlxDomain = (typeof OLX_DOMAINS)[number];
 
 export interface MCPTool<TArgs = unknown, TResult = unknown> {
   readonly name: string;
+  readonly title?: string | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodSchema<TArgs>;
   execute(args: TArgs, signal?: AbortSignal): Promise<Result<TResult>>;

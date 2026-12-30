@@ -1,4 +1,4 @@
-import { request as httpRequest, type OutgoingHttpHeaders } from 'node:http';
+import { Agent as HttpAgent, request as httpRequest, type OutgoingHttpHeaders } from 'node:http';
 import { createConnection } from 'node:net';
 import { describe, it, expect, afterEach } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -21,12 +21,17 @@ interface SimpleResponse {
 
 function sendHttp(
   url: string,
-  options: { method?: string; headers?: OutgoingHttpHeaders; body?: string } = {}
+  options: {
+    method?: string;
+    headers?: OutgoingHttpHeaders;
+    body?: string;
+    agent?: HttpAgent;
+  } = {}
 ): Promise<SimpleResponse> {
   return new Promise((resolve, reject) => {
     const req = httpRequest(
       url,
-      { method: options.method ?? 'GET', headers: options.headers },
+      { method: options.method ?? 'GET', headers: options.headers, agent: options.agent },
       res => {
         let body = '';
         res.setEncoding('utf8');
@@ -216,8 +221,18 @@ describe('startHttpServer', () => {
       headers: { Origin: 'http://localhost:6274' },
     });
     expect(preflight.status).toBe(204);
+    expect(preflight.headers['allow']).toBe('POST, OPTIONS');
     expect(preflight.headers['access-control-allow-origin']).toBe('http://localhost:6274');
+    expect(preflight.headers['access-control-allow-methods']).toBe('GET, POST, DELETE, OPTIONS');
+    expect(preflight.headers['access-control-allow-headers']).toContain('Last-Event-ID');
+    expect(preflight.headers['access-control-expose-headers']).toContain('WWW-Authenticate');
+    expect(preflight.headers['access-control-expose-headers']).toContain('Retry-After');
     expect(preflight.headers['vary']).toBe('Origin');
+
+    // Vary: Origin is emitted even on non-Origin responses when CORS allow-listing is active.
+    const noOrigin = await sendHttp(`${baseUrl}${HEALTH_PATH}`);
+    expect(noOrigin.status).toBe(200);
+    expect(noOrigin.headers['vary']).toBe('Origin');
 
     const allowed = await sendHttp(`${baseUrl}${MCP_PATH}`, {
       method: 'POST',
@@ -232,11 +247,26 @@ describe('startHttpServer', () => {
     expect(allowed.headers['access-control-allow-origin']).toBe('http://localhost:6274');
   });
 
-  it('enforces optional Bearer authentication on /mcp while keeping /health reachable', async () => {
-    const baseUrl = await start({ authToken: 'super-secret-token' });
+  it('enforces optional Bearer authentication on /mcp (before 405, keeping OPTIONS & /health open)', async () => {
+    const baseUrl = await start({
+      authToken: '  super-secret-token  ',
+      allowedOrigins: ['http://localhost:6274'],
+    });
 
     const health = await sendHttp(`${baseUrl}${HEALTH_PATH}`);
     expect(health.status).toBe(200);
+
+    const preflight = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:6274' },
+    });
+    expect(preflight.status).toBe(204);
+
+    // Unauthenticated GET/DELETE probes receive 401 + WWW-Authenticate before 405.
+    const unauthGet = await sendHttp(`${baseUrl}${MCP_PATH}`, { method: 'GET' });
+    expect(unauthGet.status).toBe(401);
+    expect(unauthGet.headers['www-authenticate']).toBe('Bearer');
+    expect(JSON.parse(unauthGet.body).error.code).toBe(-32000);
 
     const unauth = await sendHttp(`${baseUrl}${MCP_PATH}`, {
       method: 'POST',
@@ -245,6 +275,7 @@ describe('startHttpServer', () => {
     });
     expect(unauth.status).toBe(401);
     expect(unauth.headers['www-authenticate']).toBe('Bearer');
+    expect(JSON.parse(unauth.body).error.code).toBe(-32000);
 
     const wrongToken = await sendHttp(`${baseUrl}${MCP_PATH}`, {
       method: 'POST',
@@ -262,15 +293,36 @@ describe('startHttpServer', () => {
     await client.close();
   });
 
-  it('rejects oversized bodies, JSON-RPC batch arrays, invalid media types and malformed URLs', async () => {
+  it('rejects oversized bodies cleanly on keep-alive, invalid JSON-RPC/protocol versions, bad media types and malformed URLs', async () => {
     const baseUrl = await start({ maxBodyBytes: 128 });
+    const keepAliveAgent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
 
-    const tooLarge = await sendHttp(`${baseUrl}${MCP_PATH}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', pad: 'x'.repeat(200) }),
-    });
-    expect(tooLarge.status).toBe(413);
+    try {
+      const tooLarge = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+        method: 'POST',
+        agent: keepAliveAgent,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/list',
+          pad: 'x'.repeat(200),
+        }),
+      });
+      expect(tooLarge.status).toBe(413);
+      expect(tooLarge.headers['connection']).toBe('close');
+
+      // Pooled keep-alive client immediately recovers after a 413 without hanging or desync.
+      const followUp = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+        method: 'POST',
+        agent: keepAliveAgent,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} }),
+      });
+      expect(followUp.status).toBe(200);
+    } finally {
+      keepAliveAgent.destroy();
+    }
 
     const batch = await sendHttp(`${baseUrl}${MCP_PATH}`, {
       method: 'POST',
@@ -278,7 +330,44 @@ describe('startHttpServer', () => {
       body: JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]),
     });
     expect(batch.status).toBe(400);
+    expect(batch.headers['content-type']).toBe('application/json');
     expect(batch.body).toContain('batching is not supported');
+
+    // Invalid JSON-RPC objects return application/json 400 with -32600 (no ZodError leak).
+    const badJsonRpc = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: '{}',
+    });
+    expect(badJsonRpc.status).toBe(400);
+    expect(badJsonRpc.headers['content-type']).toBe('application/json');
+    expect(JSON.parse(badJsonRpc.body)).toMatchObject({
+      jsonrpc: '2.0',
+      error: { code: -32600, message: expect.stringContaining('Invalid JSON-RPC 2.0 message') },
+      id: null,
+    });
+
+    // Unsupported MCP-Protocol-Version returns application/json 400 with -32000.
+    const badVersion = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'MCP-Protocol-Version': '2099-01-01',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(badVersion.status).toBe(400);
+    expect(badVersion.headers['content-type']).toBe('application/json');
+    expect(JSON.parse(badVersion.body).error.code).toBe(-32000);
+
+    // Non-UTF-8 charset and Accept q=0 are rejected.
+    const badCharset = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=latin1', Accept: 'application/json' },
+      body: '{}',
+    });
+    expect(badCharset.status).toBe(415);
 
     const badCt = await sendHttp(`${baseUrl}${MCP_PATH}`, {
       method: 'POST',
@@ -293,6 +382,13 @@ describe('startHttpServer', () => {
       body: '{}',
     });
     expect(badAccept.status).toBe(406);
+
+    const zeroQualityAccept = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json;q=0' },
+      body: '{}',
+    });
+    expect(zeroQualityAccept.status).toBe(406);
 
     const protocolRelative = await new Promise<string>((resolve, reject) => {
       const socket = createConnection({ host: '127.0.0.1', port: running!.address.port }, () => {
@@ -309,7 +405,7 @@ describe('startHttpServer', () => {
     expect(protocolRelative).toContain('HTTP/1.1 400');
   });
 
-  it('applies concurrency backpressure (503) and aborts in-flight tool calls on client disconnect', async () => {
+  it('bounds tools/call concurrency without starving tools/list and aborts on disconnect', async () => {
     let releaseFirst: (() => void) | undefined;
     let firstStarted: (() => void) | undefined;
     const firstStartedPromise = new Promise<void>(resolve => (firstStarted = resolve));
@@ -353,10 +449,31 @@ describe('startHttpServer', () => {
 
     await firstStartedPromise;
 
-    const busy = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+    // Control-plane calls (tools/list, notifications) stay responsive during heavy scrapes.
+    const listDuringScrape = await sendHttp(`${baseUrl}${MCP_PATH}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    expect(listDuringScrape.status).toBe(200);
+
+    const notification = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    expect(notification.status).toBe(202);
+
+    // Concurrent tools/call receives 503 + Retry-After when capacity is full.
+    const busy = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'echo', arguments: {} },
+      }),
     });
     expect(busy.status).toBe(503);
     expect(busy.headers['retry-after']).toBe('5');
@@ -365,6 +482,116 @@ describe('startHttpServer', () => {
     await abortObservedPromise;
     expect(aborted).toBe(true);
     releaseFirst?.();
+  });
+
+  it('queues tools/call within maxQueueSize without exceeding maxConcurrency and recovers from server factory errors', async () => {
+    let active = 0;
+    let peakActive = 0;
+    let failOnce = true;
+
+    const baseFactory = createEchoServer(async args => {
+      active++;
+      peakActive = Math.max(peakActive, active);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      active--;
+      return JSON.stringify(args);
+    });
+
+    const baseUrl = await start({ maxConcurrency: 1, maxQueueSize: 4 }, signal => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient factory failure');
+      }
+      return baseFactory(signal);
+    });
+
+    // A throw inside createProtocolServer returns 500 and MUST release its limiter slot.
+    const failed = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'tools/call',
+        params: { name: 'echo', arguments: { step: 'fail' } },
+      }),
+    });
+    expect(failed.status).toBe(500);
+
+    // Subsequent queued tools/call requests execute strictly one at a time (atomic permit handoff).
+    const responses = await Promise.all(
+      [1, 2, 3].map(id =>
+        sendHttp(`${baseUrl}${MCP_PATH}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name: 'echo', arguments: { id } },
+          }),
+        })
+      )
+    );
+    expect(responses.map(r => r.status)).toEqual([200, 200, 200]);
+    expect(peakActive).toBe(1);
+  });
+
+  it('supports allowAnyHost, container loopback /health probes, POST /health 405, and strict option validation', async () => {
+    // Container-style explicit allowedHosts still allows loopback GET /health while blocking evil hosts & /mcp loopback.
+    const baseUrl = await start({ allowedHosts: ['olx-mcp:3000'] });
+
+    const localHealth = await sendHttp(`${baseUrl}${HEALTH_PATH}`);
+    expect(localHealth.status).toBe(200);
+
+    const postHealth = await sendHttp(`${baseUrl}${HEALTH_PATH}`, {
+      method: 'POST',
+      headers: { Host: 'olx-mcp:3000' },
+    });
+    expect(postHealth.status).toBe(405);
+    expect(postHealth.headers['allow']).toBe('GET, HEAD');
+
+    const evilHealth = await sendHttp(`${baseUrl}${HEALTH_PATH}`, {
+      headers: { Host: 'evil.example:3000' },
+    });
+    expect(evilHealth.status).toBe(403);
+
+    const localMcpBlocked = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(localMcpBlocked.status).toBe(403);
+
+    await running!.close();
+    running = undefined;
+
+    // allowAnyHost accepts arbitrary Host headers.
+    const anyHostUrl = await start({ allowAnyHost: true });
+    const anyHostHealth = await sendHttp(`${anyHostUrl}${HEALTH_PATH}`, {
+      headers: { Host: 'any-host.internal:9999' },
+    });
+    expect(anyHostHealth.status).toBe(200);
+
+    // Programmatic validation rejects unsafe / out-of-range options.
+    await expect(
+      startHttpServer(createEchoServer(), { host: '127.0.0.1', port: 0, allowedHosts: ['*'] })
+    ).rejects.toThrow(/Invalid allowed host/);
+    await expect(
+      startHttpServer(createEchoServer(), { host: '127.0.0.1', port: 0, allowedOrigins: ['*'] })
+    ).rejects.toThrow(/Wildcard and null origins/);
+    await expect(
+      startHttpServer(createEchoServer(), { host: '127.0.0.1', port: 0, authToken: '   ' })
+    ).rejects.toThrow(/authToken/);
+    await expect(
+      startHttpServer(createEchoServer(), { host: '127.0.0.1', port: 0, maxConcurrency: 0 })
+    ).rejects.toThrow(/maxConcurrency/);
+    await expect(
+      startHttpServer(createEchoServer(), { host: '127.0.0.1', port: 0, maxQueueSize: -1 })
+    ).rejects.toThrow(/maxQueueSize/);
+    await expect(
+      startHttpServer(createEchoServer(), { host: '127.0.0.1', port: 0, maxBodyBytes: 0 })
+    ).rejects.toThrow(/maxBodyBytes/);
   });
 
   it('makes close() idempotent across duplicate shutdown calls', async () => {

@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 export type TransportType = 'stdio' | 'http';
 
 export interface CliOptions {
@@ -25,33 +27,57 @@ export const DEFAULT_MAX_CONCURRENCY = 4;
 export const MAX_ALLOWED_CONCURRENCY = 32;
 
 const STRICT_UNSIGNED_INT = /^\d+$/;
-const IPV4_LOOPBACK = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const IPV6_MAPPED_LOOPBACK = /^(?:::ffff:|0:0:0:0:0:ffff:)127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const INVALID_HOST_CHARS = /[\s/?#@]|^https?:\/\//i;
+const IPV4_OCTET = '(?:0|[1-9]\\d?|1\\d\\d|2[0-4]\\d|25[0-5])';
+const IPV4_LOOPBACK = new RegExp(`^127\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}$`);
+const IPV6_MAPPED_LOOPBACK = new RegExp(
+  `^(?:::ffff:|0:0:0:0:0:ffff:)127\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}$`
+);
+const INVALID_HOST_CHARS = /[\s/?#@*]|^https?:\/\//i;
+
+/**
+ * Normalize a bind host string, unwrapping bracketed IPv6 literals (e.g. `[::1]` -> `::1`)
+ * so `httpServer.listen()` accepts them while leaving non-IPv6 inputs untouched.
+ */
+export function normalizeBindHost(host: string): string {
+  const trimmed = host.trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1);
+    if (inner.includes(':')) {
+      return inner;
+    }
+  }
+  return trimmed;
+}
 
 /** Returns true when `host` identifies a loopback interface (localhost, 127.0.0.0/8, ::1). */
 export function isLoopbackHost(host: string): boolean {
-  const normalized = stripBrackets(host.trim().toLowerCase());
+  const normalized = normalizeBindHost(host).toLowerCase();
   if (!normalized) return false;
-  if (normalized === 'localhost' || normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') {
+  if (normalized === 'localhost') return true;
+  if (isIP(normalized) === 0) return false;
+  if (normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') {
     return true;
   }
-  const v4 = IPV4_LOOPBACK.exec(normalized) ?? IPV6_MAPPED_LOOPBACK.exec(normalized);
-  if (!v4) return false;
-  return [v4[1], v4[2], v4[3]].every(octet => Number(octet) <= 255);
+  return IPV4_LOOPBACK.test(normalized) || IPV6_MAPPED_LOOPBACK.test(normalized);
 }
 
 /** Default DNS-rebinding `Host` allow-list for a loopback bind on `port`. */
-export function loopbackAllowedHosts(port: number): string[] {
-  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
+export function loopbackAllowedHosts(port: number, bindHost?: string): string[] {
+  const baseHosts = ['127.0.0.1', 'localhost', '[::1]'];
+  if (bindHost) {
+    const normalized = normalizeBindHost(bindHost).toLowerCase();
+    if (normalized && isLoopbackHost(normalized)) {
+      const formatted = normalized.includes(':') ? `[${normalized}]` : normalized;
+      if (!baseHosts.includes(formatted)) {
+        baseHosts.push(formatted);
+      }
+    }
+  }
+  const hosts = baseHosts.map(h => `${h}:${port}`);
   if (port === 80) {
-    hosts.push('127.0.0.1', 'localhost', '[::1]');
+    hosts.push(...baseHosts);
   }
   return hosts;
-}
-
-function stripBrackets(host: string): string {
-  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 }
 
 function readEnv(
@@ -70,29 +96,27 @@ function parseBooleanFlag(raw: string | undefined, name: string): boolean {
   throw new Error(`Invalid value "${raw}" for ${name}. Expected "true" or "false".`);
 }
 
-function parseHostList(raw: string): string[] {
-  const entries = raw
-    .split(',')
-    .map(entry => entry.trim().toLowerCase())
-    .filter(Boolean);
+export function validateAllowedHosts(rawEntries: readonly string[]): string[] {
+  const entries = rawEntries.map(entry => entry.trim().toLowerCase()).filter(Boolean);
   if (entries.length === 0) {
     throw new Error('Allowed hosts list cannot be empty. Omit the flag or pass --allow-any-host.');
   }
   for (const entry of entries) {
     if (INVALID_HOST_CHARS.test(entry)) {
       throw new Error(
-        `Invalid allowed host "${entry}". Expected host or host:port without scheme or path.`
+        `Invalid allowed host "${entry}". Expected host or host:port without scheme, wildcard, or path.`
       );
     }
   }
   return [...new Set(entries)];
 }
 
-function parseOriginList(raw: string): string[] {
-  const entries = raw
-    .split(',')
-    .map(entry => entry.trim())
-    .filter(Boolean);
+function parseHostList(raw: string): string[] {
+  return validateAllowedHosts(raw.split(','));
+}
+
+export function validateAllowedOrigins(rawEntries: readonly string[]): string[] {
+  const entries = rawEntries.map(entry => entry.trim()).filter(Boolean);
   if (entries.length === 0) {
     throw new Error('Allowed origins list cannot be empty.');
   }
@@ -111,10 +135,14 @@ function parseOriginList(raw: string): string[] {
     }
     if (
       (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
-      parsed.origin !== entry.replace(/\/$/, '') ||
+      parsed.pathname !== '/' ||
+      parsed.search !== '' ||
+      parsed.hash !== '' ||
       entry.endsWith('/') ||
-      parsed.username ||
-      parsed.password
+      entry.includes('?') ||
+      entry.includes('#') ||
+      parsed.username !== '' ||
+      parsed.password !== ''
     ) {
       throw new Error(
         `Invalid allowed origin "${entry}". Expected an exact origin like "http://localhost:6274" with no path or trailing slash.`
@@ -123,6 +151,10 @@ function parseOriginList(raw: string): string[] {
     normalized.push(parsed.origin);
   }
   return [...new Set(normalized)];
+}
+
+function parseOriginList(raw: string): string[] {
+  return validateAllowedOrigins(raw.split(','));
 }
 
 /**
@@ -154,7 +186,9 @@ export function parseCliOptions(
     throw new Error(`Invalid transport "${transport}". Expected "stdio" or "http".`);
   }
 
-  const host = (flags.get('host') ?? readEnv(env, 'OLX_MCP_HOST') ?? DEFAULT_HTTP_HOST).trim();
+  const host = normalizeBindHost(
+    flags.get('host') ?? readEnv(env, 'OLX_MCP_HOST') ?? DEFAULT_HTTP_HOST
+  );
   if (!host) {
     throw new Error('Invalid host "". Expected a non-empty bind address.');
   }
@@ -200,7 +234,7 @@ export function parseCliOptions(
     allowedHosts = undefined;
   } else if (isLoopbackHost(host)) {
     // When binding ephemeral port 0, defer allow-list construction until after listen().
-    allowedHosts = port > 0 ? loopbackAllowedHosts(port) : undefined;
+    allowedHosts = port > 0 ? loopbackAllowedHosts(port, host) : undefined;
   } else if (transport === 'http') {
     throw new Error(
       `Non-loopback bind host "${host}" requires --allowed-hosts (e.g. --allowed-hosts olx-mcp:${port || DEFAULT_HTTP_PORT}) or --allow-any-host.`
@@ -210,7 +244,8 @@ export function parseCliOptions(
   const rawAllowedOrigins = flags.get('allowed-origins') ?? readEnv(env, 'OLX_MCP_ALLOWED_ORIGINS');
   const allowedOrigins = rawAllowedOrigins !== undefined ? parseOriginList(rawAllowedOrigins) : [];
 
-  const authToken = flags.get('auth-token') ?? readEnv(env, 'OLX_MCP_AUTH_TOKEN');
+  const rawAuthToken = flags.get('auth-token') ?? readEnv(env, 'OLX_MCP_AUTH_TOKEN');
+  const authToken = rawAuthToken?.trim() || undefined;
 
   return {
     transport,
@@ -239,7 +274,7 @@ function readFlags(argv: readonly string[]): Map<string, string> {
   const flags = new Map<string, string>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (!arg) continue;
+    if (arg === undefined) continue;
     if (!arg.startsWith('-')) {
       throw new Error(`Unexpected positional argument "${arg}".`);
     }
@@ -260,7 +295,7 @@ function readFlags(argv: readonly string[]): Map<string, string> {
       throw new Error(`Unknown flag "--${name}".`);
     }
     const value = eq === -1 ? argv[++i] : arg.slice(eq + 1);
-    if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+    if (value === undefined || value.trim() === '' || (eq === -1 && value.startsWith('--'))) {
       throw new Error(`Missing value for --${name}`);
     }
     flags.set(name, value);
