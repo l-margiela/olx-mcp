@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Browser, Page, Response } from 'playwright';
 import { NonRetryableError, PlaywrightScraper } from '../base/scraper.interface.js';
 import {
@@ -18,9 +19,8 @@ import { DEFAULT_USER_AGENT, getDomainConfig } from './domain-config.js';
 import {
   categoryFiltersFromState,
   encodeCategoryPath,
-  fetchOlxCategoryState,
-  getCachedOlxCategoryState,
   isOlxCategoryReference,
+  loadCachedOlxCategoryState,
   resolveOlxCategory,
 } from './category-filters.js';
 import {
@@ -81,7 +81,11 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   async scrape(filters: SearchFilters, signal?: AbortSignal): Promise<Result<SearchResult>> {
     try {
-      const result = await this.retryOperation(() => this.performSearch(filters, signal));
+      const result = await this.retryOperation(
+        () => this.performSearch(filters, signal),
+        undefined,
+        signal
+      );
       return createResult(result);
     } catch (error) {
       return createError(error instanceof Error ? error : new Error(String(error)));
@@ -90,9 +94,8 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   private async performSearch(filters: SearchFilters, signal?: AbortSignal): Promise<SearchResult> {
     this.validateSearchFilters(filters);
+    const searchUrl = await this.prepareSearchUrl(filters, signal);
     return await this.withPage(async page => {
-      const searchUrl = await this.prepareSearchUrl(page, filters, signal);
-
       const response = await page.goto(searchUrl, { waitUntil: 'networkidle' });
       await this.waitForSearchResults(page);
 
@@ -155,11 +158,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     }
   }
 
-  protected async prepareSearchUrl(
-    page: Page,
-    filters: SearchFilters,
-    signal?: AbortSignal
-  ): Promise<string> {
+  protected async prepareSearchUrl(filters: SearchFilters, signal?: AbortSignal): Promise<string> {
     const { category, attributes } = filters;
     const location = filters.location?.trim() as LocationId | undefined;
 
@@ -167,11 +166,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       this.buildSearchUrl({ ...filters, location: location || undefined, category: undefined })
     );
     if (category) {
-      const state = await getCachedOlxCategoryState(
-        this.domainConfig.domain,
-        () => fetchOlxCategoryState(this.domainConfig.domain, page.request),
-        signal
-      );
+      const state = await loadCachedOlxCategoryState(this.domainConfig.domain, signal);
       const selectedCategory = resolveOlxCategory(state, category);
       if (!selectedCategory) {
         throw new NonRetryableError(
@@ -391,13 +386,23 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     return { listings, cardCount: cards.length };
   }
 
-  /** Bounded so a long-lived server cannot accumulate every URL it has seen. */
+  /** Bounded LRU cache so a long-lived server cannot accumulate every URL it has seen. */
   private rememberUrl(id: ListingId, target: ListingDetailTarget): void {
+    this.urlCache.delete(id);
     if (this.urlCache.size >= BaseOlxScraper.URL_CACHE_LIMIT) {
       const oldest = this.urlCache.keys().next();
       if (!oldest.done) this.urlCache.delete(oldest.value);
     }
     this.urlCache.set(id, target);
+  }
+
+  private getCachedUrl(id: ListingId): ListingDetailTarget | undefined {
+    const target = this.urlCache.get(id);
+    if (target) {
+      this.urlCache.delete(id);
+      this.urlCache.set(id, target);
+    }
+    return target;
   }
 
   private async extractPaginationInfo(page: Page, currentPage: number, cardCount: number) {
@@ -456,12 +461,11 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     const id = BaseOlxScraper.parseListingId(url);
     if (id) return id as ListingId;
 
-    // No id in the href (promoted and redirect cards). Derive one from the URL
-    // so it stays stable across calls and unique per listing — a clock reading
-    // would be identical for every such card extracted in the same tick, and
-    // they would then overwrite each other in the URL cache.
-    const digest = Array.from(url).reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) | 0, 7);
-    return `u${(digest >>> 0).toString(36)}` as ListingId;
+    // No id in the href (promoted and redirect cards). Derive a collision-resistant
+    // identifier from the URL so it stays stable across calls and unique across
+    // long-lived multi-client HTTP sessions.
+    const digest = createHash('sha256').update(url, 'utf8').digest('hex').slice(0, 16);
+    return `u${digest}` as ListingId;
   }
 
   async getListingDetails(
@@ -472,8 +476,10 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     try {
       // options is captured by this closure, so every retry attempt re-applies
       // the same skip/include decisions.
-      const result = await this.retryOperation(() =>
-        this.performGetListingDetails(listingId, signal, options)
+      const result = await this.retryOperation(
+        () => this.performGetListingDetails(listingId, signal, options),
+        undefined,
+        signal
       );
       return createResult(result);
     } catch (error) {
@@ -490,7 +496,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       let finalUrl = '';
 
       // First check if we have the URL cached from a previous search
-      const cachedTarget = this.urlCache.get(listingId);
+      const cachedTarget = this.getCachedUrl(listingId);
       if (cachedTarget) {
         finalUrl = cachedTarget.url;
       } else {

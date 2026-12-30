@@ -3,6 +3,7 @@ import { MCPTool, Result, createResult, createError } from '../../core/types.js'
 
 export abstract class BaseTool<TArgs, TResult> implements MCPTool<TArgs, TResult> {
   abstract readonly name: string;
+  readonly title?: string | undefined;
   abstract readonly description: string;
   abstract readonly inputSchema: z.ZodType<any>;
 

@@ -1,6 +1,6 @@
-import type { APIRequestContext } from 'playwright';
+import { request as playwrightRequest, type APIRequestContext } from 'playwright';
 import type { OlxDomain } from '../../core/types.js';
-import { getDomainConfig } from './domain-config.js';
+import { DEFAULT_USER_AGENT, getDomainConfig } from './domain-config.js';
 import { parseOlxState } from './olx-state.js';
 
 // Unicode letters/digits handle live category slugs on olx.pt (e.g. ciclídeo, Caca)
@@ -169,13 +169,45 @@ export const clearOlxCategoryStateCache = (domain?: OlxDomain): void => {
   pendingCategoryStates.clear();
 };
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('Operation cancelled');
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error('Operation cancelled')
+    );
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Operation cancelled'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
 export const getCachedOlxCategoryState = async (
   domain: OlxDomain,
   loadState: () => Promise<unknown>,
   signal?: AbortSignal,
   ttlMs = DEFAULT_CATEGORY_STATE_TTL_MS
 ): Promise<unknown> => {
-  signal?.throwIfAborted();
+  throwIfAborted(signal);
   const cached = cachedCategoryStates.get(domain);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.state;
@@ -183,20 +215,27 @@ export const getCachedOlxCategoryState = async (
 
   let pending = pendingCategoryStates.get(domain);
   if (!pending) {
-    pending = Promise.resolve()
+    const created = Promise.resolve()
       .then(loadState)
       .then(state => {
-        cachedCategoryStates.set(domain, { state, expiresAt: Date.now() + ttlMs });
+        if (pendingCategoryStates.get(domain) === created) {
+          cachedCategoryStates.set(domain, { state, expiresAt: Date.now() + ttlMs });
+        }
         return state;
       })
       .finally(() => {
-        pendingCategoryStates.delete(domain);
+        if (pendingCategoryStates.get(domain) === created) {
+          pendingCategoryStates.delete(domain);
+        }
       });
-    pendingCategoryStates.set(domain, pending);
+    // Prevent Node unhandledRejection if all callers abort before the shared fetch fails.
+    created.catch(() => {});
+    pendingCategoryStates.set(domain, created);
+    pending = created;
   }
 
-  const state = await pending;
-  signal?.throwIfAborted();
+  const state = await raceWithAbort(pending, signal);
+  throwIfAborted(signal);
   return state;
 };
 
@@ -231,3 +270,26 @@ export const fetchOlxCategoryState = async (
     await response.dispose();
   }
 };
+
+/**
+ * Load and TTL-cache a domain's category catalog using a standalone Playwright APIRequestContext
+ * so shared in-flight fetches are never aborted when an individual search page closes.
+ */
+export const loadCachedOlxCategoryState = (
+  domain: OlxDomain,
+  signal?: AbortSignal,
+  ttlMs = DEFAULT_CATEGORY_STATE_TTL_MS
+): Promise<unknown> =>
+  getCachedOlxCategoryState(
+    domain,
+    async () => {
+      const context = await playwrightRequest.newContext({ userAgent: DEFAULT_USER_AGENT });
+      try {
+        return await fetchOlxCategoryState(domain, context);
+      } finally {
+        await context.dispose();
+      }
+    },
+    signal,
+    ttlMs
+  );

@@ -267,9 +267,12 @@ export const resetPlaywrightMocks = () => {
 
 // Mock the entire playwright module
 export const mockPlaywright = () => {
-  vi.mock('playwright', () => ({
+  vi.doMock('playwright', () => ({
     chromium: {
       launch: mockChromiumLaunch,
+    },
+    request: {
+      newContext: vi.fn(),
     },
     Browser: vi.fn(),
     Page: vi.fn(),

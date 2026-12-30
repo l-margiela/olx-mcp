@@ -1,3 +1,4 @@
+import { request, type APIRequestContext } from 'playwright';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CategoryId, LocationId } from '../../core/types.js';
 import {
@@ -6,7 +7,7 @@ import {
   setupOLXScrapingMocks,
 } from '../../../tests/mocks/playwright.mock.js';
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
-import { clearOlxCategoryStateCache } from './category-filters.js';
+import { clearOlxCategoryStateCache, getCachedOlxCategoryState } from './category-filters.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
 import { OLXPTScraper } from './olx-pt.scraper.js';
 import { OlxScraperFactory } from './scraper.factory.js';
@@ -142,6 +143,7 @@ describe('OLX Poland filtered searches', () => {
   const search = { domain: 'olx.pl' } as const;
   const categoryPath = 'elektronika/komputery/komputery-stacjonarne';
   let mockPage: ReturnType<typeof setupOLXScrapingMocks>['mockPage'];
+  let mockCatalogGet: ReturnType<typeof vi.fn>;
   let scraper: OLXPLScraper;
 
   const prerendered = (state: unknown) =>
@@ -179,15 +181,15 @@ describe('OLX Poland filtered searches', () => {
         },
       },
     };
-    Object.assign(mockPage, {
-      request: {
-        get: vi.fn().mockResolvedValue({
-          ok: () => true,
-          text: () => Promise.resolve(prerendered(state)),
-          dispose: vi.fn(),
-        }),
-      },
+    mockCatalogGet = vi.fn().mockResolvedValue({
+      ok: () => true,
+      text: () => Promise.resolve(prerendered(state)),
+      dispose: vi.fn().mockResolvedValue(undefined),
     });
+    vi.mocked(request.newContext).mockResolvedValue({
+      get: mockCatalogGet,
+      dispose: vi.fn().mockResolvedValue(undefined),
+    } as unknown as APIRequestContext);
   });
 
   it.each(['1197', 'elektronika/komputery/komputery-stacjonarne'])(
@@ -302,9 +304,7 @@ describe('OLX Poland filtered searches', () => {
     assertIsSuccess(first);
     assertIsSuccess(second);
     expect(new URL(mockPage.goto.mock.calls[0]![0]).pathname).toBe(`/${categoryPath}/warszawa/`);
-    expect(
-      (mockPage as unknown as { request: { get: ReturnType<typeof vi.fn> } }).request.get
-    ).toHaveBeenCalledOnce();
+    expect(mockCatalogGet).toHaveBeenCalledOnce();
   });
 
   it('returns an empty page when the local filters exclude every listing', async () => {
@@ -348,15 +348,14 @@ describe('OLX Poland filtered searches', () => {
       categories: { list: { 37: { id: 37, path: 'elektronika', name: 'Електроніка' } } },
       listing: { filters: { data: {} } },
     };
-    Object.assign(mockPage, {
-      request: {
-        get: vi.fn().mockResolvedValue({
-          ok: () => true,
-          text: () => Promise.resolve(prerendered(uaState)),
-          dispose: vi.fn(),
-        }),
-      },
-    });
+    vi.mocked(request.newContext).mockResolvedValueOnce({
+      get: vi.fn().mockResolvedValue({
+        ok: () => true,
+        text: () => Promise.resolve(prerendered(uaState)),
+        dispose: vi.fn().mockResolvedValue(undefined),
+      }),
+      dispose: vi.fn().mockResolvedValue(undefined),
+    } as unknown as APIRequestContext);
     const uaScraper = new OlxScraperFactory(browser).getScraper('olx.ua');
     const result = await uaScraper.scrape({
       domain: 'olx.ua',
@@ -387,15 +386,14 @@ describe('OLX Poland filtered searches', () => {
       categories: { list: { 30: { id: 30, path: 'animais/peixes/ciclídeo', name: 'Ciclídeo' } } },
       listing: { filters: { data: {} } },
     };
-    Object.assign(mockPage, {
-      request: {
-        get: vi.fn().mockResolvedValue({
-          ok: () => true,
-          text: () => Promise.resolve(prerendered(ptState)),
-          dispose: vi.fn(),
-        }),
-      },
-    });
+    vi.mocked(request.newContext).mockResolvedValueOnce({
+      get: vi.fn().mockResolvedValue({
+        ok: () => true,
+        text: () => Promise.resolve(prerendered(ptState)),
+        dispose: vi.fn().mockResolvedValue(undefined),
+      }),
+      dispose: vi.fn().mockResolvedValue(undefined),
+    } as unknown as APIRequestContext);
     const ptScraper = new OLXPTScraper(browser);
     const result = await ptScraper.scrape({
       domain: 'olx.pt',
@@ -406,5 +404,54 @@ describe('OLX Poland filtered searches', () => {
     assertIsSuccess(result);
     const url = new URL(mockPage.goto.mock.calls[0]![0]);
     expect(url.pathname).toBe('/animais/peixes/cicl%C3%ADdeo/q-aquario/');
+  });
+
+  it('aborts waiting on a shared category catalog fetch without breaking in-flight callers or cache-clear isolation', async () => {
+    clearOlxCategoryStateCache();
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    const firstFetch = new Promise<unknown>(resolve => (resolveFirst = resolve));
+
+    const controller = new AbortController();
+    const abortedCaller = getCachedOlxCategoryState('olx.pl', () => firstFetch, controller.signal);
+    const healthyCaller = getCachedOlxCategoryState('olx.pl', () => firstFetch);
+
+    controller.abort(new Error('client gone'));
+    await expect(abortedCaller).rejects.toThrow(/client gone/);
+
+    // Clearing cache mid-flight prevents the old request from overwriting a newer fetch.
+    clearOlxCategoryStateCache('olx.pl');
+    const freshResult = getCachedOlxCategoryState('olx.pl', async () => ({ fresh: true }));
+    resolveFirst?.({ stale: true });
+
+    await expect(healthyCaller).resolves.toEqual({ stale: true });
+    await expect(freshResult).resolves.toEqual({ fresh: true });
+    await expect(
+      getCachedOlxCategoryState('olx.pl', async () => ({ unused: true }))
+    ).resolves.toEqual({ fresh: true });
+  });
+
+  it('fails with Operation cancelled and closes the page once when aborted during detail extraction', async () => {
+    // Prime the listing URL cache via a search so getListingDetails navigates directly.
+    const searchRes = await scraper.scrape({ ...search, query: 'telefon' });
+    assertIsSuccess(searchRes);
+    const cachedId = searchRes.data.listings[0]!.id;
+    const cachedUrl = searchRes.data.listings[0]!.url;
+
+    mockPage.close.mockClear();
+    const controller = new AbortController();
+    mockPage.url.mockReturnValue(cachedUrl);
+    mockPage.$eval.mockImplementation(async () => {
+      controller.abort();
+      throw new Error('Target page closed');
+    });
+
+    const result = await scraper.getListingDetails(cachedId, controller.signal, {
+      includeImages: false,
+      includeSellerInfo: false,
+    });
+
+    assertIsError(result);
+    expect(result.error.message).toBe('Operation cancelled');
+    expect(mockPage.close).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,16 +1,13 @@
-import { request } from 'playwright';
 import { z } from 'zod';
 import { OLX_DOMAINS, type OlxDomain } from '../../core/types.js';
 import {
   categoryFiltersFromState,
-  fetchOlxCategoryState,
-  getCachedOlxCategoryState,
   isOlxCategoryReference,
+  loadCachedOlxCategoryState,
   resolveOlxCategory,
   type CategoryFilter,
   type OlxCategory,
 } from '../../scrapers/olx/category-filters.js';
-import { DEFAULT_USER_AGENT } from '../../scrapers/olx/domain-config.js';
 import { BaseTool } from '../base/base-tool.js';
 
 const GetCategoryFiltersArgsSchema = z.object({
@@ -39,6 +36,7 @@ export class GetCategoryFiltersTool extends BaseTool<
   GetCategoryFiltersResult
 > {
   readonly name = 'getCategoryFilters';
+  override readonly title = 'Get OLX Category Filters';
   readonly description =
     'Discover category filter keys and allowed values for searchListings attributes on any supported OLX domain (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua)';
   readonly inputSchema = GetCategoryFiltersArgsSchema;
@@ -47,18 +45,7 @@ export class GetCategoryFiltersTool extends BaseTool<
     args: GetCategoryFiltersArgs,
     signal?: AbortSignal
   ): Promise<GetCategoryFiltersResult> {
-    const state = await getCachedOlxCategoryState(
-      args.domain,
-      async () => {
-        const context = await request.newContext({ userAgent: DEFAULT_USER_AGENT });
-        try {
-          return await fetchOlxCategoryState(args.domain, context);
-        } finally {
-          await context.dispose();
-        }
-      },
-      signal
-    );
+    const state = await loadCachedOlxCategoryState(args.domain, signal);
 
     const category = resolveOlxCategory(state, args.category);
     if (!category) throw new Error('OLX category not found. Use its ID or full slug path.');
