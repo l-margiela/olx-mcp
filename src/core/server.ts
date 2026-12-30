@@ -112,6 +112,7 @@ export class OLXMCPServer {
   private scraperFactory?: OlxScraperFactory | undefined;
   private launchPromise?: Promise<void> | undefined;
   private cachedTools?: CachedToolListing[] | undefined;
+  private retryRelaunchTimer?: ReturnType<typeof setTimeout> | undefined;
   private lastAutoRelaunchAt = 0;
   private closing = false;
 
@@ -147,7 +148,16 @@ export class OLXMCPServer {
   /** Returns true when Chromium is launched and connected. */
   isHealthy(): boolean {
     if (this.closing || this.launchPromise) return false;
-    return this.isBrowserConnected();
+    if (this.isBrowserConnected()) return true;
+    // If a prior background recovery failed transiently, allow readiness probes
+    // to retry after the cooldown window instead of staying stuck at 503.
+    if (
+      this.lastAutoRelaunchAt > 0 &&
+      Date.now() - this.lastAutoRelaunchAt >= AUTO_RELAUNCH_COOLDOWN_MS
+    ) {
+      this.scheduleBackgroundRecovery();
+    }
+    return false;
   }
 
   async initialize(): Promise<void> {
@@ -186,6 +196,10 @@ export class OLXMCPServer {
   }
 
   private async launchAndRegister(): Promise<void> {
+    if (this.closing) {
+      throw new Error('Server is shutting down');
+    }
+
     const browser = await chromium.launch({
       headless: this.config.headless ?? true,
       args: [
@@ -219,20 +233,42 @@ export class OLXMCPServer {
     this.cachedTools = this.buildToolListings();
     this.scraperFactory = scraperFactory;
     this.browser = browser;
+    if (this.retryRelaunchTimer) {
+      clearTimeout(this.retryRelaunchTimer);
+      this.retryRelaunchTimer = undefined;
+    }
 
     // Trigger background recovery if Chromium dies while idle so readiness probes (/health)
     // can recover without waiting for an incoming tools/call.
     if (typeof browser.once === 'function') {
       browser.once('disconnected', () => {
         if (this.closing || this.browser !== browser) return;
-        const now = Date.now();
-        if (now - this.lastAutoRelaunchAt < AUTO_RELAUNCH_COOLDOWN_MS) return;
-        this.lastAutoRelaunchAt = now;
-        void this.ensureBrowserHealthy().catch(error => {
-          console.error('Background Chromium relaunch failed:', error);
-        });
+        this.scheduleBackgroundRecovery();
       });
     }
+  }
+
+  private scheduleBackgroundRecovery(): void {
+    if (this.closing || this.launchPromise || this.retryRelaunchTimer) return;
+    const elapsed = Date.now() - this.lastAutoRelaunchAt;
+    const delayMs = Math.max(0, AUTO_RELAUNCH_COOLDOWN_MS - elapsed);
+
+    const runRecovery = () => {
+      this.retryRelaunchTimer = undefined;
+      if (this.closing || this.launchPromise || this.isBrowserConnected()) return;
+      this.lastAutoRelaunchAt = Date.now();
+      void this.ensureBrowserHealthy().catch(error => {
+        console.error('Background Chromium relaunch failed:', error);
+      });
+    };
+
+    if (delayMs === 0) {
+      runRecovery();
+      return;
+    }
+
+    this.retryRelaunchTimer = setTimeout(runRecovery, delayMs);
+    this.retryRelaunchTimer.unref?.();
   }
 
   private buildToolListings(): CachedToolListing[] {
@@ -318,6 +354,11 @@ export class OLXMCPServer {
   async cleanup(): Promise<void> {
     this.closing = true;
     this.cachedTools = undefined;
+    this.lastAutoRelaunchAt = 0;
+    if (this.retryRelaunchTimer) {
+      clearTimeout(this.retryRelaunchTimer);
+      this.retryRelaunchTimer = undefined;
+    }
     const inFlight = this.launchPromise;
     if (inFlight) {
       await inFlight.catch(() => {});

@@ -229,6 +229,13 @@ describe('startHttpServer', () => {
     expect(preflight.headers['access-control-expose-headers']).toContain('Retry-After');
     expect(preflight.headers['vary']).toBe('Origin');
 
+    // Non-Origin OPTIONS /mcp returns 204 Allow without advertising CORS headers.
+    const plainOptions = await sendHttp(`${baseUrl}${MCP_PATH}`, { method: 'OPTIONS' });
+    expect(plainOptions.status).toBe(204);
+    expect(plainOptions.headers['allow']).toBe('POST, OPTIONS');
+    expect(plainOptions.headers['access-control-allow-methods']).toBeUndefined();
+    expect(plainOptions.headers['access-control-allow-headers']).toBeUndefined();
+
     // Vary: Origin is emitted even on non-Origin responses when CORS allow-listing is active.
     const noOrigin = await sendHttp(`${baseUrl}${HEALTH_PATH}`);
     expect(noOrigin.status).toBe(200);
@@ -320,6 +327,71 @@ describe('startHttpServer', () => {
         body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} }),
       });
       expect(followUp.status).toBe(200);
+
+      // Streaming chunked 413 (no Content-Length) also tears down cleanly on keep-alive.
+      const chunkedTooLarge = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+        method: 'POST',
+        agent: keepAliveAgent,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'Transfer-Encoding': 'chunked',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/list',
+          pad: 'y'.repeat(256),
+        }),
+      });
+      expect(chunkedTooLarge.status).toBe(413);
+      expect(chunkedTooLarge.headers['connection']).toBe('close');
+
+      // Early 415 with unread POST body closes keep-alive cleanly without draining.
+      const earlyBadCt = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+        method: 'POST',
+        agent: keepAliveAgent,
+        headers: {
+          'Content-Type': 'text/plain',
+          Accept: 'application/json',
+          'Transfer-Encoding': 'chunked',
+        },
+        body: 'z'.repeat(256),
+      });
+      expect(earlyBadCt.status).toBe(415);
+      expect(earlyBadCt.headers['connection']).toBe('close');
+
+      // Unexpected body on unauthenticated 2xx /health & OPTIONS closes socket instead of draining.
+      const healthWithBody = await sendHttp(`${baseUrl}${HEALTH_PATH}`, {
+        method: 'GET',
+        agent: keepAliveAgent,
+        headers: { 'Transfer-Encoding': 'chunked' },
+        body: 'unexpected-body',
+      });
+      expect(healthWithBody.status).toBe(200);
+      expect(healthWithBody.headers['connection']).toBe('close');
+
+      const optionsWithBody = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+        method: 'OPTIONS',
+        agent: keepAliveAgent,
+        headers: { 'Transfer-Encoding': 'chunked' },
+        body: 'unexpected-body',
+      });
+      expect(optionsWithBody.status).toBe(204);
+      expect(optionsWithBody.headers['connection']).toBe('close');
+
+      // Uppercase RFC 9110 media types are normalized before SDK v1.17.4's case-sensitive checks.
+      const uppercaseHeaders = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+        method: 'POST',
+        agent: keepAliveAgent,
+        headers: {
+          'Content-Type': 'APPLICATION/JSON; CHARSET=UTF-8',
+          Accept: 'APPLICATION/JSON, TEXT/EVENT-STREAM',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} }),
+      });
+      expect(uppercaseHeaders.status).toBe(200);
+      expect(uppercaseHeaders.headers['content-type']).toBe('application/json');
     } finally {
       keepAliveAgent.destroy();
     }
@@ -535,6 +607,72 @@ describe('startHttpServer', () => {
     );
     expect(responses.map(r => r.status)).toEqual([200, 200, 200]);
     expect(peakActive).toBe(1);
+  });
+
+  it('releases a queued RequestLimiter slot when a queued client disconnects', async () => {
+    let releaseFirst: (() => void) | undefined;
+    let firstStarted: (() => void) | undefined;
+    const firstStartedPromise = new Promise<void>(resolve => (firstStarted = resolve));
+
+    const baseUrl = await start(
+      { maxConcurrency: 1, maxQueueSize: 1 },
+      createEchoServer(async args => {
+        if ((args as { id?: number })?.id === 1) {
+          firstStarted?.();
+          await new Promise<void>(resolve => (releaseFirst = resolve));
+        }
+        return JSON.stringify(args);
+      })
+    );
+
+    const callBody = (id: number) =>
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'echo', arguments: { id } },
+      });
+
+    // 1. Occupy the single active slot.
+    const req1Promise = sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: callBody(1),
+    });
+    await firstStartedPromise;
+
+    // 2. Occupy the single queue slot, then disconnect before req1 completes.
+    const req2 = httpRequest(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    });
+    req2.on('error', () => {});
+    req2.end(callBody(2));
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // Confirm queue is full while req2 is waiting.
+    const busyWhileQueued = await sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: callBody(3),
+    });
+    expect(busyWhileQueued.status).toBe(503);
+
+    // Abort queued req2 and confirm a new request can now enter the freed queue slot.
+    req2.destroy();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const req4Promise = sendHttp(`${baseUrl}${MCP_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: callBody(4),
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    releaseFirst?.();
+
+    const [res1, res4] = await Promise.all([req1Promise, req4Promise]);
+    expect(res1.status).toBe(200);
+    expect(res4.status).toBe(200);
   });
 
   it('supports allowAnyHost, container loopback /health probes, POST /health 405, and strict option validation', async () => {

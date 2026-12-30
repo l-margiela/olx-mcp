@@ -113,7 +113,7 @@ client-disconnect cancellation), and `GET /health` reports `200 {"status":"ok"}`
   a browser-based client such as MCP Inspector, allow its exact origin with
   `--allowed-origins http://localhost:6274`.
 - **Containers / non-loopback binds:** Binding to `--host 0.0.0.0` fails closed unless you specify
-  `--allowed-hosts` (e.g. `--allowed-hosts olx-mcp:3000,localhost:3000`) or explicitly opt out with
+  `--allowed-hosts` (e.g. `--allowed-hosts olx-mcp:3000,localhost:3000,127.0.0.1:3000`) or explicitly opt out with
   `--allow-any-host`. Local loopback `GET`/`HEAD /health` probes (`127.0.0.1:<port>`, `localhost:<port>`)
   remain accepted for container healthchecks alongside `--allowed-hosts`. Pass the Bearer token via
   `OLX_MCP_AUTH_TOKEN` whenever exposing the endpoint beyond localhost:
@@ -122,7 +122,7 @@ client-disconnect cancellation), and `GET /health` reports `200 {"status":"ok"}`
 docker run -d --name olx-mcp -p 127.0.0.1:3000:3000 \
   -e OLX_MCP_TRANSPORT=http \
   -e OLX_MCP_HOST=0.0.0.0 \
-  -e OLX_MCP_ALLOWED_HOSTS=olx-mcp:3000,localhost:3000 \
+  -e OLX_MCP_ALLOWED_HOSTS=olx-mcp:3000,localhost:3000,127.0.0.1:3000 \
   -e OLX_MCP_AUTH_TOKEN="$OLX_MCP_AUTH_TOKEN" \
   --health-cmd "curl -fsS http://127.0.0.1:3000/health || exit 1" \
   olx-mcp

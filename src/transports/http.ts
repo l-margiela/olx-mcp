@@ -383,7 +383,11 @@ async function handleRequest(
     const healthy = config.isHealthy();
     const status = healthy ? 200 : 503;
     const payload = healthy ? '{"status":"ok"}' : '{"status":"unhealthy"}';
-    res.writeHead(status, { 'Content-Type': 'application/json' });
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (hasUnreadRequestBody(req, false)) {
+      applyUnreadBodyClose(req, res, headers, true);
+    }
+    res.writeHead(status, headers);
     res.end(req.method === 'HEAD' ? undefined : payload);
     return;
   }
@@ -395,12 +399,16 @@ async function handleRequest(
 
   // 5. CORS preflight for browser clients on allowed origins (must remain unauthenticated).
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      Allow: HTTP_ALLOW_METHODS,
-      'Access-Control-Allow-Methods': CORS_ALLOW_METHODS,
-      'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
-      'Access-Control-Max-Age': '600',
-    });
+    const headers: Record<string, string> = { Allow: HTTP_ALLOW_METHODS };
+    if (rawOrigin !== undefined) {
+      headers['Access-Control-Allow-Methods'] = CORS_ALLOW_METHODS;
+      headers['Access-Control-Allow-Headers'] = CORS_ALLOW_HEADERS;
+      headers['Access-Control-Max-Age'] = '600';
+    }
+    if (hasUnreadRequestBody(req, false)) {
+      applyUnreadBodyClose(req, res, headers, true);
+    }
+    res.writeHead(204, headers);
     res.end();
     return;
   }
@@ -434,21 +442,18 @@ async function handleRequest(
     );
     return;
   }
+  // Normalize case-insensitive RFC 9110 media type before passing to SDK v1.17.4, which
+  // checks content-type.includes("application/json") case-sensitively.
+  req.headers['content-type'] = 'application/json';
 
   const acceptHeader = req.headers.accept;
   if (!acceptsJson(acceptHeader)) {
     sendJsonRpcError(req, res, 406, -32000, 'Not Acceptable: Client must accept application/json');
     return;
   }
-  // SDK v1.17.4 requires both tokens in Accept even with enableJsonResponse: true.
-  // Normalize JSON-accepting clients (e.g. curl or simple HTTP MCP clients) so unary JSON responses work.
-  if (
-    !acceptHeader ||
-    !acceptHeader.toLowerCase().includes('application/json') ||
-    !acceptHeader.toLowerCase().includes('text/event-stream')
-  ) {
-    req.headers.accept = 'application/json, text/event-stream';
-  }
+  // SDK v1.17.4 checks Accept case-sensitively for both tokens even with enableJsonResponse: true.
+  // Normalize unconditionally after verifying JSON acceptance so curl and uppercase headers work.
+  req.headers.accept = 'application/json, text/event-stream';
 
   // 9. Read & parse bounded JSON body; pre-validate JSON-RPC 2.0 and MCP-Protocol-Version
   // so invalid payloads return clean application/json 400s without leaking ZodErrors or taking slots.
@@ -702,7 +707,7 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
       fail(new HttpRequestError(400, -32700, 'Parse error: Request stream failed'));
     const onAborted = () => fail(new ClientDisconnectedError());
     const onClose = () => {
-      if (!settled && !req.complete) {
+      if (!settled && (!req.complete || !req.readableEnded)) {
         fail(new ClientDisconnectedError());
       }
     };
@@ -725,6 +730,38 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   }
 }
 
+function hasUnreadRequestBody(req: IncomingMessage, includeBodyBearingMethods: boolean): boolean {
+  if (req.complete) return false;
+  return (
+    req.headers['transfer-encoding'] !== undefined ||
+    (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0') ||
+    (includeBodyBearingMethods &&
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      req.method !== 'OPTIONS')
+  );
+}
+
+function applyUnreadBodyClose(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: Record<string, string>,
+  forceClose = false
+): void {
+  if (!forceClose && !hasUnreadRequestBody(req, true)) return;
+  req.pause();
+  res.shouldKeepAlive = false;
+  headers['Connection'] = 'close';
+  res.once('finish', () => {
+    if (req.destroyed) return;
+    const timer = setTimeout(() => {
+      if (!req.destroyed) req.destroy();
+    }, 250);
+    timer.unref?.();
+    req.once('close', () => clearTimeout(timer));
+  });
+}
+
 function sendJsonRpcError(
   req: IncomingMessage,
   res: ServerResponse,
@@ -733,26 +770,8 @@ function sendJsonRpcError(
   message: string
 ): void {
   if (res.destroyed || res.writableEnded) return;
-  const hasUnreadBody =
-    !req.complete &&
-    (req.headers['transfer-encoding'] !== undefined ||
-      (req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0') ||
-      (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS'));
-  const shouldClose = status === 413 || hasUnreadBody;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (shouldClose) {
-    req.pause();
-    res.shouldKeepAlive = false;
-    headers['Connection'] = 'close';
-    res.once('finish', () => {
-      if (req.destroyed) return;
-      const timer = setTimeout(() => {
-        if (!req.destroyed) req.destroy();
-      }, 250);
-      timer.unref?.();
-      req.once('close', () => clearTimeout(timer));
-    });
-  }
+  applyUnreadBodyClose(req, res, headers, status === 413);
   res
     .writeHead(status, headers)
     .end(JSON.stringify({ jsonrpc: '2.0', error: { code, message }, id: null }));

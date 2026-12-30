@@ -228,3 +228,92 @@ it('auto-recovers in the background when Chromium emits disconnected while idle'
     await server.cleanup();
   }
 });
+
+it('does not spawn a new Chromium process if cleanup() begins while closing the previous browser', async () => {
+  let firstConnected = true;
+  let resolveOldClose: (() => void) | undefined;
+  const firstBrowser = {
+    isConnected: vi.fn(() => firstConnected),
+    close: vi.fn(() => new Promise<void>(resolve => (resolveOldClose = resolve))),
+  } as unknown as Browser;
+
+  vi.mocked(chromium.launch).mockResolvedValueOnce(firstBrowser);
+
+  const server = new OLXMCPServer({ name: 'olx-mcp-test', version: '1.0.0' });
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  await server.initialize();
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    firstConnected = false;
+    const toolCall = client.callTool({ name: 'searchListings', arguments: { domain: 'olx.pl' } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    const cleanupPromise = server.cleanup();
+    resolveOldClose?.();
+
+    await expect(toolCall).rejects.toThrow();
+    await cleanupPromise;
+    expect(chromium.launch).toHaveBeenCalledTimes(1);
+    expect(server.isHealthy()).toBe(false);
+  } finally {
+    await client.close().catch(() => {});
+    await server
+      .getServer()
+      .close()
+      .catch(() => {});
+    await server.cleanup();
+  }
+});
+
+it('retries throttled background recovery after a transient idle-crash relaunch failure', async () => {
+  vi.useFakeTimers();
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  let onDisconnected: (() => void) | undefined;
+  let firstConnected = true;
+  const firstBrowser = {
+    isConnected: vi.fn(() => firstConnected),
+    close: vi.fn().mockResolvedValue(undefined),
+    once: vi.fn((event: string, listener: () => void) => {
+      if (event === 'disconnected') onDisconnected = listener;
+    }),
+  } as unknown as Browser;
+  const recoveredBrowser = {
+    isConnected: vi.fn().mockReturnValue(true),
+    close: vi.fn().mockResolvedValue(undefined),
+    once: vi.fn(),
+  } as unknown as Browser;
+
+  vi.mocked(chromium.launch)
+    .mockResolvedValueOnce(firstBrowser)
+    .mockRejectedValueOnce(new Error('transient launch failure'))
+    .mockResolvedValueOnce(recoveredBrowser);
+
+  const server = new OLXMCPServer({ name: 'olx-mcp-test', version: '1.0.0' });
+  try {
+    await server.initialize();
+    firstConnected = false;
+    onDisconnected?.();
+    await vi.advanceTimersByTimeAsync(10);
+
+    // First background recovery failed; stays unhealthy during cooldown without hot-looping.
+    expect(chromium.launch).toHaveBeenCalledTimes(2);
+    expect(server.isHealthy()).toBe(false);
+    expect(chromium.launch).toHaveBeenCalledTimes(2);
+
+    // After the 5s cooldown elapses, the next /health check triggers a throttled retry.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(server.isHealthy()).toBe(false);
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(chromium.launch).toHaveBeenCalledTimes(3);
+    expect(server.isHealthy()).toBe(true);
+  } finally {
+    await server.cleanup();
+    errorSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
