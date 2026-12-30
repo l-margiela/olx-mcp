@@ -209,7 +209,9 @@ OLX defines options separately for each domain and category. A desktop disk filt
 
 For multiple choices, pass an array of option values. For a numeric filter, pass a pair of strings for the lower and upper bounds, such as `{ "filter_float_milage": ["10000", "50000"] }` for vehicle mileage. Append `:from` or `:to` to the key for a one-sided range. Use `"1"` for a checkbox.
 
-Use `photosOnly` to require photos and `sellerType` for `private` or `business` sellers. Set `distance` in whole kilometres together with a city-level `location` (region/district slugs such as `lisboa` on `olx.pt` do not support radius filtering). The `condition` filter accepts `new`, `used`, `damaged` or `refurbished` where available. For category- or domain-specific choices such as undamaged cars, use the discovered attribute instead.
+Use `photosOnly` to require photos and `sellerType` for `private` or `business` sellers. Set `distance` in whole kilometres together with a city-level `location` (Portuguese district capitals such as `Lisboa`, `Porto`, `Guarda`, `Coimbra`, `Braga`, `Faro` are automatically mapped to their OLX.pt city slugs when `distance` is set; non-city region/voivodeship slugs on other domains do not support radius filtering). The `condition` filter accepts `new`, `used`, `damaged` or `refurbished` where available. For category- or domain-specific choices such as undamaged cars, use the discovered attribute instead.
+
+Note that OLX pins promoted listings above organic results even when `sortBy` is set — combine `sortBy` (e.g. `price-asc` or `date`) with `excludePromoted: true` when strict ordering matters.
 
 Three filters run on the current OLX results page before the MCP applies `limit`.
 
@@ -265,6 +267,7 @@ Dates use UTC. OLX may expose delivery pricing only in search results. The base 
 - `npm run dev` - Run in development mode with hot reload
 - `npm start` - Run the built server
 - `npm test` - Run tests (when available)
+- `npm run verify:live` - Run live 5-domain, `tsx` serialization, and HTTP MCP smoke verification (requires `npm run build` and internet access)
 - `npm run clean` - Clean build artifacts
 
 ### Releasing

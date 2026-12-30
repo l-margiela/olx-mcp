@@ -24,9 +24,10 @@ import {
   resolveOlxCategory,
 } from './category-filters.js';
 import {
-  extractListingMetadataByUrl,
+  extractListingPageMetadata,
   lookupListingMetadata,
   type ListingMetadataMode,
+  type ParsedListingPageMetadata,
 } from './olx-listing-metadata.js';
 import {
   applyOlxCategoryFilters,
@@ -34,6 +35,7 @@ import {
   createOlxListingPredicate,
 } from './search-filters.js';
 import {
+  extractCleanText,
   extractDescriptionText,
   extractDetailPriceText,
   extractGalleryImages,
@@ -47,13 +49,13 @@ interface ListingDetailTarget {
 
 export interface ListingMetadataMatch {
   readonly metadata: ListingMetadata;
+  readonly location?: string | undefined;
   readonly canonical?: ListingDetailTarget;
 }
 
 export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, SearchResult> {
   private static readonly URL_CACHE_LIMIT = 2000;
-  private static readonly LOCATION_PATH =
-    /^[\p{L}\p{N}][\p{L}\p{N} ._-]*(?:\/[\p{L}\p{N}][\p{L}\p{N} ._-]*)*$/u;
+  private static readonly LOCATION_PATH = /^[\p{L}\p{N}][\p{L}\p{N} ._'’ʼ-]*$/u;
 
   protected readonly domainConfig: DomainConfig;
   private readonly urlCache = new Map<string, ListingDetailTarget>();
@@ -97,6 +99,14 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     const searchUrl = await this.prepareSearchUrl(filters, signal);
     return await this.withPage(async page => {
       const response = await page.goto(searchUrl, { waitUntil: 'networkidle' });
+      const safeLocation = filters.location?.normalize('NFC').trim().slice(0, 200);
+      if (response?.status?.() === 404) {
+        throw new NonRetryableError(
+          safeLocation
+            ? `${this.domainConfig.domain} returned HTTP 404 for location "${safeLocation}" — verify the location slug on ${this.domainConfig.domain}.`
+            : `${this.domainConfig.domain} returned HTTP 404 for search page.`
+        );
+      }
       await this.waitForSearchResults(page);
 
       if (signal?.aborted) {
@@ -104,12 +114,24 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       }
 
       const currentPage = filters.page || 1;
-      const { listings, cardCount } = await this.extractListings(
+      const { listings, cardCount, hasSearchListingState } = await this.extractListings(
         page,
         response,
         filters.limit,
         this.searchListingPredicate(filters)
       );
+
+      // OLX requires a city_id for search[dist]: sending distance with a region/district
+      // slug returns HTTP 200 with listing.listing omitted from SSR state. Surface an
+      // actionable error before pagination queries rather than silently returning 0 results.
+      if (filters.distance !== undefined && cardCount === 0 && hasSearchListingState === false) {
+        throw new NonRetryableError(
+          `${this.domainConfig.domain} could not apply distance (${filters.distance} km) to location ` +
+            `"${safeLocation ?? ''}" — OLX requires a city-level location slug (not a region/district). ` +
+            `Try a specific city slug or omit distance.`
+        );
+      }
+
       const pagination = await this.extractPaginationInfo(page, currentPage, cardCount);
 
       // The card selector going stale yields no cards at all, so extractListings
@@ -139,16 +161,35 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
   protected validateSearchFilters(filters: SearchFilters): void {
     const { category, attributes, distance } = filters;
     const rawLocation = filters.location;
-    const location = rawLocation?.trim();
-    if (
-      rawLocation !== undefined &&
-      rawLocation.length > 0 &&
-      (!location || !BaseOlxScraper.LOCATION_PATH.test(location))
-    ) {
-      throw new NonRetryableError(`Use a valid ${this.domainConfig.domain} location name or slug`);
+    const location = rawLocation?.normalize('NFC').trim();
+    if (rawLocation !== undefined && rawLocation.length > 0) {
+      if (!location || location.length > 200) {
+        throw new NonRetryableError(
+          `Use a valid ${this.domainConfig.domain} location name or slug`
+        );
+      }
+      if (location.includes('/') && !location.startsWith('/')) {
+        throw new NonRetryableError(
+          `Use a valid ${this.domainConfig.domain} location name or slug — pass a single city or region without "/" (e.g. "cascais" or "warszawa")`
+        );
+      }
+      if (
+        !BaseOlxScraper.LOCATION_PATH.test(location) ||
+        this.domainConfig.urlPatterns.searchPath(location, undefined, { distance }) ===
+          this.domainConfig.urlPatterns.searchPath()
+      ) {
+        throw new NonRetryableError(
+          `Use a valid ${this.domainConfig.domain} location name or slug`
+        );
+      }
     }
-    if (distance !== undefined && !location) {
-      throw new NonRetryableError('Distance requires a location');
+    if (distance !== undefined) {
+      if (!Number.isSafeInteger(distance) || distance <= 0) {
+        throw new NonRetryableError('Distance must be a positive whole number of kilometres');
+      }
+      if (!location) {
+        throw new NonRetryableError('Distance requires a location');
+      }
     }
     if (attributes && Object.keys(attributes).length > 0 && !category) {
       throw new NonRetryableError('Attributes require a category');
@@ -160,7 +201,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
   protected async prepareSearchUrl(filters: SearchFilters, signal?: AbortSignal): Promise<string> {
     const { category, attributes } = filters;
-    const location = filters.location?.trim() as LocationId | undefined;
+    const location = filters.location?.normalize('NFC').trim() as LocationId | undefined;
 
     const url = new URL(
       this.buildSearchUrl({ ...filters, location: location || undefined, category: undefined })
@@ -176,7 +217,8 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 
       const { pathPrefix, searchPath } = this.domainConfig.urlPatterns;
       const listingPath = searchPath();
-      const suffix = location
+      const hasLocationSegment = Boolean(location) && !url.pathname.startsWith(listingPath);
+      const suffix = hasLocationSegment
         ? url.pathname.slice(pathPrefix.length)
         : url.pathname.slice(listingPath.length - 1);
       url.pathname = `${pathPrefix}/${encodeCategoryPath(selectedCategory.path)}${suffix}`;
@@ -201,7 +243,9 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
   }
 
   protected buildSearchUrl(filters: SearchFilters): string {
-    const path = this.domainConfig.urlPatterns.searchPath(filters.location, filters.query);
+    const path = this.domainConfig.urlPatterns.searchPath(filters.location, filters.query, {
+      distance: filters.distance,
+    });
     const url = new URL(path, this.domainConfig.baseUrl);
 
     // Handle category as URL parameter
@@ -240,16 +284,16 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     return url.toString();
   }
 
-  protected async readListingMetadataByUrl(
+  protected async readListingPageMetadata(
     response: Response | null,
     mode: ListingMetadataMode,
     options: ListingDetailsOptions = {}
-  ): Promise<ReadonlyMap<string, ListingMetadataMatch>> {
-    if (!response) return new Map();
+  ): Promise<ParsedListingPageMetadata> {
+    if (!response) return { metadataByUrl: new Map() };
     const html = await response.text().catch(() => undefined);
     return html
-      ? extractListingMetadataByUrl(html, this.domainConfig.domain, options.includeSellerInfo, mode)
-      : new Map();
+      ? extractListingPageMetadata(html, this.domainConfig.domain, options.includeSellerInfo, mode)
+      : { metadataByUrl: new Map() };
   }
 
   protected allowsListingNavigation(url: URL): boolean {
@@ -270,61 +314,137 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     response: Response | null,
     limit?: number,
     matches?: (listing: Listing) => boolean
-  ): Promise<{ listings: Listing[]; cardCount: number }> {
+  ): Promise<{
+    listings: Listing[];
+    cardCount: number;
+    hasSearchListingState?: boolean | undefined;
+  }> {
     const { listingCard, title, price, location, image, link } = this.domainConfig.selectors.search;
 
     // One round-trip for the whole page. Reading each field per card over
     // separate $eval calls cost ~5 calls x ~50 cards of browser IPC per search.
+    // Avoid named inner helper functions inside this callback: tsx/esbuild
+    // wraps named inner functions in __name(), which throws in Chromium.
     const cardResult = page.$$eval(
       listingCard,
-      (elements, selectors) =>
-        elements.map(card => {
-          const readText = (selector: string) =>
-            card.querySelector(selector)?.textContent?.trim() || '';
+      (elements, selectors) => {
+        const maxNodes = 10_000;
+        const skipTags = /^(?:STYLE|SCRIPT|NOSCRIPT|TEMPLATE|SVG)$/i;
+        const noThumbPattern = /\/no_thumbnail(?:\.[^/?#]+)?\.svg$/i;
 
+        return elements.map(card => {
+          const textFields: string[] = [];
+          for (const sel of [selectors.title, selectors.location]) {
+            const el = card.querySelector(sel);
+            if (!el) {
+              textFields.push('');
+              continue;
+            }
+            if (!el.childNodes || el.childNodes.length === 0) {
+              textFields.push(el.textContent?.trim() || '');
+              continue;
+            }
+            const parts: string[] = [];
+            const stack: Array<Element['childNodes'][number]> = [el];
+            let visited = 0;
+            while (stack.length > 0 && visited < maxNodes) {
+              const node = stack.pop()!;
+              visited++;
+              if (node.nodeType === 3) {
+                if (node.textContent) parts.push(node.textContent);
+                continue;
+              }
+              if (node.nodeType !== 1) continue;
+              const elem = node as Element;
+              if ((elem as HTMLElement).hidden) continue;
+              if (skipTags.test(elem.tagName || '')) continue;
+              const kids = elem.childNodes;
+              if (kids && kids.length > 0) {
+                for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]!);
+              } else if (!kids && elem.textContent) {
+                parts.push(elem.textContent);
+              }
+            }
+            textFields.push(parts.join('').trim());
+          }
+
+          let priceText = '';
           const priceElement = card.querySelector(selectors.price);
-          const readPrice = () => {
-            if (!priceElement) return '';
+          if (priceElement) {
             // The amount is the element's own text; its children are injected
             // <style> tags and <span> labels for the negotiable flag ("do
             // negocjacji", "Negociavel", ...) that textContent would append to
-            // the amount. Reading direct text nodes keeps this
-            // language-independent.
-            const ownText = Array.from(priceElement.childNodes)
+            // the amount. Reading direct text nodes keeps this language-independent.
+            priceText = Array.from(priceElement.childNodes || [])
               .filter(node => node.nodeType === 3)
               .map(node => node.textContent || '')
               .join('')
               .trim();
-            if (ownText) return ownText;
 
-            // No direct text node means the markup changed shape; fall back to
-            // everything except the injected stylesheets.
-            return Array.from(priceElement.childNodes)
-              .filter(node => {
-                const tag = node.nodeName.toLowerCase();
-                return tag !== 'style' && tag !== 'script';
-              })
-              .map(node => node.textContent || '')
-              .join('')
-              .trim();
-          };
+            if (!priceText) {
+              const parts: string[] = [];
+              const stack: Array<Element['childNodes'][number]> = [priceElement];
+              let visited = 0;
+              while (stack.length > 0 && visited < maxNodes) {
+                const node = stack.pop()!;
+                visited++;
+                if (node.nodeType === 3) {
+                  if (node.textContent) parts.push(node.textContent);
+                  continue;
+                }
+                if (node.nodeType !== 1) continue;
+                const elem = node as Element;
+                if ((elem as HTMLElement).hidden) continue;
+                if (skipTags.test(elem.tagName || '')) continue;
+                const kids = elem.childNodes;
+                if (kids && kids.length > 0) {
+                  for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]!);
+                } else if (!kids && elem.textContent) {
+                  parts.push(elem.textContent);
+                }
+              }
+              priceText = parts.join('').trim();
+            }
+          }
 
+          // Inspect src then data-src so a lazy-load placeholder src does not shadow a real data-src.
+          let imageUrl = '';
           const imageElement = card.querySelector(selectors.image);
+          if (imageElement) {
+            for (const raw of [
+              imageElement.getAttribute('src'),
+              imageElement.getAttribute('data-src'),
+            ]) {
+              const trimmed = raw?.trim() || '';
+              if (!trimmed) continue;
+              let parsed: URL;
+              try {
+                parsed = new URL(trimmed);
+              } catch {
+                continue;
+              }
+              if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+              if (parsed.username || parsed.password) continue;
+              if (noThumbPattern.test(parsed.pathname)) continue;
+              imageUrl = parsed.href;
+              break;
+            }
+          }
 
           return {
-            title: readText(selectors.title),
-            price: readPrice(),
-            location: readText(selectors.location),
-            imageUrl:
-              imageElement?.getAttribute('src') || imageElement?.getAttribute('data-src') || '',
+            title: textFields[0] || '',
+            price: priceText,
+            location: textFields[1] || '',
+            imageUrl,
             relativeUrl: card.querySelector(selectors.link)?.getAttribute('href') || '',
           };
-        }),
+        });
+      },
       { title, price, location, image, link }
     );
-    const [cards, metadataByUrl] = await Promise.all([
+    const [cards, { metadataByUrl, hasSearchListingState }] = await Promise.all([
       cardResult,
-      this.readListingMetadataByUrl(response, 'search'),
+      this.readListingPageMetadata(response, 'search'),
     ]);
 
     const listings: Listing[] = [];
@@ -346,12 +466,13 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       const id = this.extractListingId(card.relativeUrl);
       parsedCard = true;
       const match = lookupListingMetadata(metadataByUrl, url);
+      const imageUrl = normalizeListingImageUrl(card.imageUrl);
       const listing: Listing = {
         id,
         title: card.title,
         price: card.price || undefined,
-        location: card.location || undefined,
-        imageUrl: card.imageUrl || undefined,
+        location: stripLocationDateSuffix(card.location) || match?.location || undefined,
+        ...(imageUrl ? { imageUrl } : {}),
         url: url.href,
         ...match?.metadata,
       };
@@ -383,7 +504,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       );
     }
 
-    return { listings, cardCount: cards.length };
+    return { listings, cardCount: cards.length, hasSearchListingState };
   }
 
   /** Bounded LRU cache so a long-lived server cannot accumulate every URL it has seen. */
@@ -534,7 +655,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       // normalization happens once here so the branches below stay uniform.
       const includeImages = options.includeImages ?? true;
       const includeSellerInfo = options.includeSellerInfo ?? true;
-      const [title, price, description, location, images, seller, metadataByUrl] =
+      const [title, price, description, location, images, seller, { metadataByUrl }] =
         await Promise.all([
           readText(page, detail.title),
           // Read through the extractor rather than readOptionalText: the price
@@ -553,32 +674,33 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
             ? page.$$eval(detail.images, extractGalleryImages).catch(() => [] as string[])
             : Promise.resolve([] as string[]),
           includeSellerInfo ? this.extractSellerInfo(page) : Promise.resolve(undefined),
-          this.readListingMetadataByUrl(response, 'detail', options),
+          this.readListingPageMetadata(response, 'detail', options),
         ]);
       // Cards without an embedded ID use a cached link to reach the actual ad.
       const followsCachedLink =
         cachedTarget !== undefined &&
         BaseOlxScraper.parseListingId(cachedTarget.url) === undefined &&
         detailUrl.origin === this.domainConfig.baseUrl;
-      const metadata =
+      const metadataMatch =
         resolvedId === (expectedId ?? listingId) || followsCachedLink
-          ? metadataByUrl.get(`${detailUrl.origin}${detailUrl.pathname}`)?.metadata
+          ? metadataByUrl.get(`${detailUrl.origin}${detailUrl.pathname}`)
           : undefined;
 
+      const resolvedLocation = location || metadataMatch?.location || undefined;
       return {
         id: listingId,
         title,
-        price,
-        location,
-        description: description || undefined,
+        ...(price ? { price } : {}),
+        ...(resolvedLocation ? { location: resolvedLocation } : {}),
+        ...(description ? { description } : {}),
         // The first gallery image doubles as the listing's thumbnail, matching
         // the shape search results return. Skipped parts stay absent rather
         // than empty so callers can tell "opted out" from "none found".
-        imageUrl: includeImages ? images[0] : undefined,
-        images: includeImages && images.length > 0 ? images : undefined,
+        ...(includeImages && images[0] ? { imageUrl: images[0] } : {}),
+        ...(includeImages && images.length > 0 ? { images } : {}),
         url: finalUrl,
-        seller,
-        ...metadata,
+        ...(seller ? { seller } : {}),
+        ...metadataMatch?.metadata,
       };
     }, signal);
   }
@@ -643,10 +765,64 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
 const isAsciiAlphaNum = (code: number): boolean =>
   (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 
-/** Text of the first match, or '' when the selector matches nothing. */
+/** Text of the first match excluding injected Emotion <style>/<script> tags, or '' when absent. */
 const readText = (page: Page, selector: string): Promise<string> =>
-  page.$eval(selector, el => el.textContent?.trim() || '').catch(() => '');
+  page.$eval(selector, extractCleanText).catch(() => '');
 
 /** As readText, but absent fields collapse to undefined rather than ''. */
 const readOptionalText = async (page: Page, selector: string): Promise<string | undefined> =>
   (await readText(page, selector)) || undefined;
+
+const LOCATION_SEPARATOR = /[\s\u00A0]+[-–—][\s\u00A0]+/gu;
+const LOCATION_DATE_TOKEN =
+  /(?<!\d)(?:\d{4}|\d{1,2}:\d{2})(?!\d)|(?<![\p{L}\p{N}])(?:Hoje|Ontem|Dzisiaj|Wczoraj|Azi|Ieri|Днес|Вчера|Сьогодні|Вчора|Today|Yesterday)(?![\p{L}\p{N}])/iu;
+
+/**
+ * Search-card location elements glue the publish/bump date onto the place name
+ * ("Alhadas - Para o topo a 29 de dezembro de 2026", "Paranhos - Hoje às 00:13",
+ * "Świątniki Górne - Odświeżono dnia 27 grudnia 2026"). Strip the trailing date/bump
+ * segment in strictly linear time while leaving hyphenated or multi-part place names
+ * ("Targu-Mures", "Caldas da Rainha - Santo Onofre", "Kraków - Kazimierz") intact.
+ */
+function stripLocationDateSuffix(raw: string | undefined): string {
+  const trimmed = raw?.trim() || '';
+  if (!trimmed || /^[-–—][\s\u00A0]+/.test(trimmed)) return '';
+  if (trimmed.length > 1000 || /[\r\n]/.test(trimmed)) {
+    return trimmed.slice(0, 200).trim();
+  }
+
+  LOCATION_SEPARATOR.lastIndex = 0;
+  let lastSepStart = -1;
+  let lastSepEnd = -1;
+  let match: RegExpExecArray | null;
+  while ((match = LOCATION_SEPARATOR.exec(trimmed)) !== null) {
+    lastSepStart = match.index;
+    lastSepEnd = match.index + match[0].length;
+  }
+  if (lastSepStart <= 0) return trimmed;
+
+  const tail = trimmed.slice(lastSepEnd);
+  return LOCATION_DATE_TOKEN.test(tail) ? trimmed.slice(0, lastSepStart).trim() : trimmed;
+}
+
+const NO_THUMBNAIL_PATH = /\/no_thumbnail(?:\.[^/?#]+)?\.svg$/i;
+
+/**
+ * Drop relative/internal static placeholder assets such as
+ * `/app/static/media/no_thumbnail.<hash>.svg`, inline data URIs, malformed URLs,
+ * and URLs with embedded credentials so listings without real photos omit `imageUrl`.
+ */
+function normalizeListingImageUrl(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim() || '';
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  if (parsed.username || parsed.password) return undefined;
+  if (NO_THUMBNAIL_PATH.test(parsed.pathname)) return undefined;
+  return parsed.href;
+}

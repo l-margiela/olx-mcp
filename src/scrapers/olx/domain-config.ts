@@ -40,8 +40,17 @@ const COMMON_SELECTORS: DomainSelectors = {
   },
 };
 
-/** Ordered replacements folding a language's diacritics down to ASCII. */
+/** Ordered replacements folding a language's diacritics or script down to ASCII. */
 type DiacriticFolding = ReadonlyArray<readonly [RegExp, string]>;
+
+const PORTUGUESE_FOLDING: DiacriticFolding = [
+  [/[áàâã]/g, 'a'],
+  [/[éèê]/g, 'e'],
+  [/[íìî]/g, 'i'],
+  [/[óòôõ]/g, 'o'],
+  [/[úùû]/g, 'u'],
+  [/ç/g, 'c'],
+];
 
 const POLISH_FOLDING: DiacriticFolding = [
   [/ą/g, 'a'],
@@ -56,12 +65,211 @@ const POLISH_FOLDING: DiacriticFolding = [
 ];
 
 const ROMANIAN_FOLDING: DiacriticFolding = [
-  [/ă/g, 'a'],
-  [/â/g, 'a'],
+  [/[ăâ]/g, 'a'],
   [/î/g, 'i'],
-  [/ș/g, 's'],
-  [/ț/g, 't'],
+  [/[șş]/g, 's'],
+  [/[țţ]/g, 't'],
 ];
+
+/**
+ * Bulgarian Cyrillic -> ASCII Latin transliteration for OLX.bg location slugs
+ * (applied to locations only; `q-<query>` stays Cyrillic).
+ */
+const BG_CYRILLIC_LOCATION_FOLDING: DiacriticFolding = [
+  [/щ/g, 'sht'],
+  [/ж/g, 'zh'],
+  [/ч/g, 'ch'],
+  [/ш/g, 'sh'],
+  [/ц/g, 'ts'],
+  [/ю/g, 'yu'],
+  [/я/g, 'ya'],
+  [/а/g, 'a'],
+  [/б/g, 'b'],
+  [/в/g, 'v'],
+  [/г/g, 'g'],
+  [/д/g, 'd'],
+  [/е/g, 'e'],
+  [/з/g, 'z'],
+  [/и/g, 'i'],
+  [/й/g, 'y'],
+  [/к/g, 'k'],
+  [/л/g, 'l'],
+  [/м/g, 'm'],
+  [/н/g, 'n'],
+  [/о/g, 'o'],
+  [/п/g, 'p'],
+  [/р/g, 'r'],
+  [/с/g, 's'],
+  [/т/g, 't'],
+  [/у/g, 'u'],
+  [/ф/g, 'f'],
+  [/х/g, 'h'],
+  [/ъ/g, 'a'],
+  [/ь/g, 'y'],
+];
+
+/**
+ * Ukrainian Cyrillic -> ASCII Latin transliteration fallback for OLX.ua location
+ * slugs not covered by `UA_LOCATION_ALIASES` (applied to locations only).
+ */
+const UA_CYRILLIC_LOCATION_FOLDING: DiacriticFolding = [
+  [/щ/g, 'shch'],
+  [/ж/g, 'zh'],
+  [/х/g, 'kh'],
+  [/ц/g, 'ts'],
+  [/ч/g, 'ch'],
+  [/ш/g, 'sh'],
+  [/є/g, 'ye'],
+  [/ї/g, 'yi'],
+  [/ю/g, 'yu'],
+  [/я/g, 'ya'],
+  [/а/g, 'a'],
+  [/б/g, 'b'],
+  [/в/g, 'v'],
+  [/[гґ]/g, 'h'],
+  [/д/g, 'd'],
+  [/е/g, 'e'],
+  [/з/g, 'z'],
+  [/и/g, 'y'],
+  [/і/g, 'i'],
+  [/й/g, 'y'],
+  [/к/g, 'k'],
+  [/л/g, 'l'],
+  [/м/g, 'm'],
+  [/н/g, 'n'],
+  [/о/g, 'o'],
+  [/п/g, 'p'],
+  [/р/g, 'r'],
+  [/с/g, 's'],
+  [/т/g, 't'],
+  [/у/g, 'u'],
+  [/ф/g, 'f'],
+  [/ь/g, ''],
+];
+
+/**
+ * OLX.pt concatenates multi-word place names without hyphens (e.g. "Castelo Branco" ->
+ * "castelobranco") and qualifies several major municipalities with their district suffix.
+ */
+const PT_LOCATION_ALIASES: Readonly<Record<string, string>> = {
+  'castelo-branco': 'castelobranco',
+  'viana-do-castelo': 'vianadocastelo',
+  'vila-real': 'vilareal',
+  'vila-nova-de-gaia': 'vilanovadegaia',
+  'torres-vedras': 'torresvedras',
+  'figueira-da-foz': 'figueiradafoz',
+  'caldas-da-rainha': 'caldasdarainha',
+  braganza: 'braganca',
+  sintra: 'sintra-lisboa',
+  odivelas: 'odivelas-lisboa',
+  barreiro: 'barreiro-setubal',
+  seixal: 'seixal-setubal',
+  matosinhos: 'matosinhos-porto',
+  gondomar: 'gondomar-porto',
+  maia: 'maia-porto',
+  guimaraes: 'guimaraes-braga',
+  barcelos: 'barcelos-braga',
+  covilha: 'covilha-castelobranco',
+  pontadelgada: 'pontadelgadasaosebastiao',
+  'ponta-delgada': 'pontadelgadasaosebastiao',
+  acores: 'acores-saomiguel',
+  azores: 'acores-saomiguel',
+  madeira: 'madeira-madeira',
+  ilhadamadeira: 'madeira-madeira',
+  'ilha-da-madeira': 'madeira-madeira',
+};
+
+/**
+ * On OLX.pt, bare district slugs (e.g. /lisboa/, /guarda/, /porto/) resolve to a region_id
+ * without a city_id, and OLX rejects search[dist] on region-only URLs (returning 0 results).
+ * When `distance` is specified, map each district slug to its verified OLX.pt city_id slug.
+ */
+const PT_DISTANCE_CITY_ALIASES: Readonly<Record<string, string>> = {
+  'acores-saomiguel': 'pontadelgadasaosebastiao',
+  aveiro: 'aveiro-aveiro',
+  beja: 'bejacity',
+  braga: 'bragacity',
+  braganca: 'braganzacity',
+  castelobranco: 'castelobranco-castelobranco',
+  coimbra: 'coimbracity',
+  evora: 'evora-evora',
+  faro: 'faro-faro',
+  guarda: 'guarda-guarda',
+  leiria: 'leiria-leiria',
+  lisboa: 'lisboacity',
+  'madeira-madeira': 'funchal',
+  portalegre: 'portalegrecity',
+  porto: 'portocity',
+  santarem: 'santarem-santarem',
+  setubal: 'setubalcity',
+  vianadocastelo: 'vianadocastelocity',
+  vilareal: 'vilarealcity',
+  viseu: 'viseucity',
+};
+
+const PL_LOCATION_ALIASES: Readonly<Record<string, string>> = {
+  'gorzow-wielkopolski': 'gorzow',
+};
+
+const BG_LOCATION_ALIASES: Readonly<Record<string, string>> = {
+  sofia: 'sofiya',
+  софия: 'sofiya',
+  пловдив: 'plovdiv',
+  варна: 'varna',
+  бургас: 'burgas',
+};
+
+/**
+ * OLX.ua uses historical Russian-transliterated ASCII location slugs even on `/uk/`.
+ * Map Ukrainian Cyrillic and modern Ukrainian English spellings to verified live slugs.
+ */
+const UA_LOCATION_ALIASES: Readonly<Record<string, string>> = {
+  kyiv: 'kiev',
+  київ: 'kiev',
+  lviv: 'lvov',
+  львів: 'lvov',
+  odesa: 'odessa',
+  одеса: 'odessa',
+  kharkiv: 'kharkov',
+  харків: 'kharkov',
+  dnipro: 'dnepr',
+  дніпро: 'dnepr',
+  vinnytsia: 'vinnitsa',
+  вінниця: 'vinnitsa',
+  zaporizhzhia: 'zaporozhe',
+  запоріжжя: 'zaporozhe',
+  mykolaiv: 'nikolaev',
+  миколаїв: 'nikolaev',
+  rivne: 'rovno',
+  рівне: 'rovno',
+  'ivano-frankivsk': 'ivano-frankovsk',
+  'івано-франківськ': 'ivano-frankovsk',
+  ternopil: 'ternopol',
+  тернопіль: 'ternopol',
+  khmelnytskyi: 'khmelnitskiy',
+  хмельницький: 'khmelnitskiy',
+  chernivtsi: 'chernovtsy',
+  чернівці: 'chernovtsy',
+  chernihiv: 'chernigov',
+  чернігів: 'chernigov',
+  cherkasy: 'cherkassy',
+  черкаси: 'cherkassy',
+  zhytomyr: 'zhitomir',
+  житомир: 'zhitomir',
+  uzhhorod: 'uzhgorod',
+  ужгород: 'uzhgorod',
+  'kryvyi-rih': 'krivoyrog',
+  'кривий-ріг': 'krivoyrog',
+};
+
+interface SearchPathBuilderOptions {
+  readonly folding?: DiacriticFolding;
+  readonly locationFolding?: DiacriticFolding;
+  readonly pathPrefix?: string;
+  readonly locationSpaceReplacement?: string;
+  readonly locationAliases?: Readonly<Record<string, string>>;
+  readonly distanceCityAliases?: Readonly<Record<string, string>>;
+}
 
 const fold = (value: string, folding: DiacriticFolding): string =>
   folding.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value);
@@ -76,7 +284,7 @@ const fold = (value: string, folding: DiacriticFolding): string =>
  * all-ads page, so every Cyrillic search silently returned arbitrary listings.
  */
 const slugifyQuery = (query: string, folding: DiacriticFolding): string => {
-  const slug = fold(query.toLowerCase(), folding)
+  const slug = fold(query.normalize('NFC').toLowerCase(), folding)
     // Keep letters and digits of any script; drop punctuation only.
     .replace(/[^\p{L}\p{N}\s-]/gu, '')
     .replace(/\s+/g, '-')
@@ -86,8 +294,63 @@ const slugifyQuery = (query: string, folding: DiacriticFolding): string => {
   return /^[a-z0-9-]*$/.test(slug) ? slug : encodeURIComponent(slug);
 };
 
-const slugifyLocation = (location: string, folding: DiacriticFolding): string =>
-  fold(location.toLowerCase().replace(/\s+/g, '-'), folding);
+const slugifyLocation = (
+  location: string,
+  options: SearchPathBuilderOptions,
+  distance?: number | undefined
+): string => {
+  const rawTrimmed = location.normalize('NFC').trim();
+  let start = 0;
+  let end = rawTrimmed.length;
+  while (start < end && rawTrimmed.charCodeAt(start) === 47) start++;
+  while (end > start && rawTrimmed.charCodeAt(end - 1) === 47) end--;
+  const cleaned = rawTrimmed.slice(start, end);
+  if (!cleaned || cleaned.length > 200 || /[?#\\]/.test(cleaned)) return '';
+
+  const spaceReplacement = options.locationSpaceReplacement ?? '-';
+  const normalized = fold(cleaned.toLowerCase(), options.folding ?? [])
+    .replace(/['’ʼ]/g, '')
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, ' ')
+    .replace(/ ?- ?/g, '-')
+    .replace(/ /g, spaceReplacement)
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  if (!normalized) return '';
+
+  const aliases = options.locationAliases;
+  let resolved = aliases && Object.hasOwn(aliases, normalized) ? aliases[normalized]! : normalized;
+
+  if (options.locationFolding && !/^[a-z0-9-]+$/.test(resolved)) {
+    const transliterated = fold(resolved, options.locationFolding)
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '');
+    resolved =
+      aliases && Object.hasOwn(aliases, transliterated) ? aliases[transliterated]! : transliterated;
+  }
+
+  // On OLX.pt, valid hyphenated slugs only ever have a single `<city>-<district>` hyphen.
+  // Multi-hyphen kebab-case names (e.g. "vila-franca-de-xira") collapse without hyphens.
+  if (
+    spaceReplacement === '' &&
+    resolved.includes('-') &&
+    resolved.indexOf('-') !== resolved.lastIndexOf('-')
+  ) {
+    const spaceless = resolved.replace(/-/g, '');
+    resolved = aliases && Object.hasOwn(aliases, spaceless) ? aliases[spaceless]! : spaceless;
+  }
+
+  if (
+    distance !== undefined &&
+    options.distanceCityAliases &&
+    Object.hasOwn(options.distanceCityAliases, resolved)
+  ) {
+    resolved = options.distanceCityAliases[resolved]!;
+  }
+
+  if (!resolved) return '';
+  return /^[a-z0-9-]+$/.test(resolved) ? resolved : encodeURIComponent(resolved);
+};
 
 /**
  * OLX addresses searches either as <pathPrefix>/<location>/q-<query>/ or, with
@@ -95,10 +358,17 @@ const slugifyLocation = (location: string, folding: DiacriticFolding): string =>
  * "all ads" path.
  */
 const buildSearchPath =
-  (listingPath: string, folding: DiacriticFolding = [], pathPrefix = '') =>
-  (location?: string, query?: string): string => {
-    if (location) {
-      const base = `${pathPrefix}/${slugifyLocation(location, folding)}`;
+  (listingPath: string, options: SearchPathBuilderOptions = {}) =>
+  (
+    location?: string,
+    query?: string,
+    searchOptions?: { readonly distance?: number | undefined }
+  ): string => {
+    const folding = options.folding ?? [];
+    const pathPrefix = options.pathPrefix ?? '';
+    const slug = location ? slugifyLocation(location, options, searchOptions?.distance) : '';
+    if (slug) {
+      const base = `${pathPrefix}/${slug}`;
       return query ? `${base}/q-${slugifyQuery(query, folding)}/` : `${base}/`;
     }
     return query ? `${listingPath}q-${slugifyQuery(query, folding)}/` : listingPath;
@@ -135,7 +405,12 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     selectors: COMMON_SELECTORS,
     urlPatterns: {
       pathPrefix: '',
-      searchPath: buildSearchPath('/ads/'),
+      searchPath: buildSearchPath('/ads/', {
+        folding: PORTUGUESE_FOLDING,
+        locationSpaceReplacement: '',
+        locationAliases: PT_LOCATION_ALIASES,
+        distanceCityAliases: PT_DISTANCE_CITY_ALIASES,
+      }),
       detailPathPattern: /^\/(?:d\/)?anuncio\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
       ...COMMON_URL_PARAMS,
     },
@@ -156,7 +431,10 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     selectors: COMMON_SELECTORS,
     urlPatterns: {
       pathPrefix: '',
-      searchPath: buildSearchPath('/oferty/', POLISH_FOLDING),
+      searchPath: buildSearchPath('/oferty/', {
+        folding: POLISH_FOLDING,
+        locationAliases: PL_LOCATION_ALIASES,
+      }),
       detailPathPattern: /^\/(?:d\/)?oferta\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
       ...COMMON_URL_PARAMS,
     },
@@ -177,7 +455,10 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     selectors: COMMON_SELECTORS,
     urlPatterns: {
       pathPrefix: '',
-      searchPath: buildSearchPath('/ads/'),
+      searchPath: buildSearchPath('/ads/', {
+        locationFolding: BG_CYRILLIC_LOCATION_FOLDING,
+        locationAliases: BG_LOCATION_ALIASES,
+      }),
       detailPathPattern: /^\/(?:d\/)?ad\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
       ...COMMON_URL_PARAMS,
     },
@@ -198,7 +479,7 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     selectors: COMMON_SELECTORS,
     urlPatterns: {
       pathPrefix: '',
-      searchPath: buildSearchPath('/oferte/', ROMANIAN_FOLDING),
+      searchPath: buildSearchPath('/oferte/', { folding: ROMANIAN_FOLDING }),
       detailPathPattern: /^\/(?:d\/)?oferta\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
       ...COMMON_URL_PARAMS,
     },
@@ -220,7 +501,11 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
     selectors: COMMON_SELECTORS,
     urlPatterns: {
       pathPrefix: '/uk',
-      searchPath: buildSearchPath('/uk/list/', [], '/uk'),
+      searchPath: buildSearchPath('/uk/list/', {
+        pathPrefix: '/uk',
+        locationFolding: UA_CYRILLIC_LOCATION_FOLDING,
+        locationAliases: UA_LOCATION_ALIASES,
+      }),
       detailPathPattern: /^\/(?:d\/)?(?:(?:uk|ru)\/)?obyavlenie\/[^/]+-ID([A-Za-z0-9]+)\.html$/,
       ...COMMON_URL_PARAMS,
     },
@@ -228,11 +513,10 @@ export const OLX_DOMAIN_CONFIGS: Record<OlxDomain, DomainConfig> = {
 };
 
 export const getDomainConfig = (domain: OlxDomain): DomainConfig => {
-  const config = OLX_DOMAIN_CONFIGS[domain];
-  if (!config) {
+  if (!Object.hasOwn(OLX_DOMAIN_CONFIGS, domain)) {
     throw new Error(`Unsupported OLX domain: ${domain}`);
   }
-  return config;
+  return OLX_DOMAIN_CONFIGS[domain];
 };
 
 export const getSupportedDomains = (): OlxDomain[] => {
@@ -240,5 +524,5 @@ export const getSupportedDomains = (): OlxDomain[] => {
 };
 
 export const isDomainSupported = (domain: string): domain is OlxDomain => {
-  return domain in OLX_DOMAIN_CONFIGS;
+  return Object.hasOwn(OLX_DOMAIN_CONFIGS, domain);
 };

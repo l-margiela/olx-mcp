@@ -71,7 +71,11 @@ export interface DomainSelectors {
 
 export interface DomainUrlPatterns {
   readonly pathPrefix: string;
-  readonly searchPath: (location?: string, query?: string) => string;
+  readonly searchPath: (
+    location?: string,
+    query?: string,
+    options?: { readonly distance?: number | undefined }
+  ) => string;
   readonly detailPathPattern: RegExp;
   readonly priceParams: {
     readonly min: string;
