@@ -1,6 +1,7 @@
+import { performance } from 'node:perf_hooks';
 import { request, type APIRequestContext } from 'playwright';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CategoryId, LocationId } from '../../core/types.js';
+import type { CategoryId, LocationId, OlxDomain } from '../../core/types.js';
 import {
   createPlaywrightMocks,
   resetPlaywrightMocks,
@@ -8,6 +9,7 @@ import {
 } from '../../../tests/mocks/playwright.mock.js';
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
 import { clearOlxCategoryStateCache, getCachedOlxCategoryState } from './category-filters.js';
+import { getDomainConfig, isDomainSupported } from './domain-config.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
 import { OLXPTScraper } from './olx-pt.scraper.js';
 import { OlxScraperFactory } from './scraper.factory.js';
@@ -404,6 +406,204 @@ describe('OLX Poland filtered searches', () => {
     assertIsSuccess(result);
     const url = new URL(mockPage.goto.mock.calls[0]![0]);
     expect(url.pathname).toBe('/animais/peixes/cicl%C3%ADdeo/q-aquario/');
+  });
+
+  it.each([
+    ['olx.pt', { location: 'Guarda', query: 'robô', distance: 50 }, '/guarda-guarda/q-robo/', '50'],
+    [
+      'olx.pt',
+      { location: 'Lisboa', query: 'bicicleta', distance: 30 },
+      '/lisboacity/q-bicicleta/',
+      '30',
+    ],
+    ['olx.pt', { location: 'Lisboa', query: 'bicicleta' }, '/lisboa/q-bicicleta/', null],
+    [
+      'olx.pt',
+      { location: 'Évora', query: 'bicicleta', distance: 30 },
+      '/evora-evora/q-bicicleta/',
+      '30',
+    ],
+    ['olx.pt', { location: 'Évora', query: 'bicicleta' }, '/evora/q-bicicleta/', null],
+    ['olx.pt', { location: 'Castelo Branco', distance: 30 }, '/castelobranco-castelobranco/', '30'],
+    ['olx.pt', { location: 'Castelo Branco' }, '/castelobranco/', null],
+    ['olx.pt', { location: 'Vila Nova de Gaia', distance: 30 }, '/vilanovadegaia/', '30'],
+    ['olx.pt', { location: 'Sintra', distance: 30 }, '/sintra-lisboa/', '30'],
+    ['olx.pt', { location: 'Barreiro' }, '/barreiro-setubal/', null],
+    ['olx.pt', { location: 'Bragança', distance: 30 }, '/braganzacity/', '30'],
+    ['olx.pt', { location: 'Braganza' }, '/braganca/', null],
+    ['olx.pt', { location: 'Braganza', distance: 30 }, '/braganzacity/', '30'],
+    ['olx.pt', { location: 'Açores' }, '/acores-saomiguel/', null],
+    ['olx.pt', { location: 'Açores', distance: 30 }, '/pontadelgadasaosebastiao/', '30'],
+    ['olx.pt', { location: 'Madeira', distance: 30 }, '/funchal/', '30'],
+    ['olx.pt', { location: 'vila-franca-de-xira' }, '/vilafrancadexira/', null],
+    ['olx.pt', { location: 'E\u0301vora', distance: 30 }, '/evora-evora/', '30'],
+    ['olx.pl', { location: 'Gorzów Wielkopolski' }, '/gorzow/', null],
+    ['olx.pl', { location: 'Bielsko - Biała' }, '/bielsko-biala/', null],
+    ['olx.pl', { location: 'Krako\u0301w' }, '/krakow/', null],
+    ['olx.bg', { location: 'София', distance: 30 }, '/sofiya/', '30'],
+    ['olx.bg', { location: 'Русе', distance: 30 }, '/ruse/', '30'],
+    ['olx.bg', { location: 'Стара Загора' }, '/stara-zagora/', null],
+    ['olx.bg', { location: 'Велико Търново' }, '/veliko-tarnovo/', null],
+    ['olx.ro', { location: 'Braşov' }, '/brasov/', null],
+    ['olx.ro', { location: 'Constanţa' }, '/constanta/', null],
+    ['olx.ro', { location: 'Cluj - Napoca' }, '/cluj-napoca/', null],
+    ['olx.ua', { location: 'Київ', distance: 30 }, '/uk/kiev/', '30'],
+    ['olx.ua', { location: 'Киі\u0308в', distance: 30 }, '/uk/kiev/', '30'],
+    ['olx.ua', { location: 'Вінниця' }, '/uk/vinnitsa/', null],
+    ['olx.ua', { location: 'Vinnytsia' }, '/uk/vinnitsa/', null],
+    ['olx.ua', { location: 'Полтава' }, '/uk/poltava/', null],
+    ['olx.ua', { location: 'Запоріжжя' }, '/uk/zaporozhe/', null],
+    ['olx.ua', { location: "Кам'янець-Подільський" }, '/uk/kamyanets-podilskyy/', null],
+  ] as const)(
+    'resolves %s location/distance slugs (%o -> %s)',
+    async (domain, params, expectedPath, expectedDist) => {
+      const { browser } = createPlaywrightMocks();
+      ({ mockPage } = setupOLXScrapingMocks());
+      const domainScraper = new OlxScraperFactory(browser).getScraper(domain);
+
+      const result = await domainScraper.scrape({
+        domain,
+        ...(params as Record<string, unknown>),
+      } as Parameters<OLXPLScraper['scrape']>[0]);
+
+      assertIsSuccess(result);
+      const url = new URL(mockPage.goto.mock.calls[0]![0]);
+      expect(url.pathname).toBe(expectedPath);
+      expect(url.searchParams.get('search[dist]')).toBe(expectedDist);
+    }
+  );
+
+  it('rejects slash-qualified locations, invalid distances, and prototype keys on domain guards', async () => {
+    const slashResult = await scraper.scrape({
+      ...search,
+      location: 'warszawa/mokotow' as LocationId,
+    });
+    assertIsError(slashResult);
+    expect(slashResult.error.message).toContain('without "/"');
+    expect(mockPage.goto).not.toHaveBeenCalled();
+
+    const negDist = await scraper.scrape({
+      ...search,
+      location: 'warszawa' as LocationId,
+      distance: -5,
+    });
+    assertIsError(negDist);
+    expect(negDist.error.message).toContain('positive whole number');
+
+    const ptConfig = getDomainConfig('olx.pt');
+    expect(ptConfig.urlPatterns.searchPath('   ', 'bike')).toBe('/ads/q-bike/');
+    expect(ptConfig.urlPatterns.searchPath('/evil.example', 'bike')).toBe('/evilexample/q-bike/');
+    expect(ptConfig.urlPatterns.searchPath('///', 'bike')).toBe('/ads/q-bike/');
+
+    // Empty-transliteration locations (apostrophe-only or Ukrainian soft sign) must be rejected.
+    const apostropheLoc = await scraper.scrape({ ...search, location: 'ʼ' as LocationId });
+    assertIsError(apostropheLoc);
+    expect(apostropheLoc.error.message).toContain('Use a valid olx.pl location');
+
+    const { browser: uaBrowser } = createPlaywrightMocks();
+    const uaScraper = new OlxScraperFactory(uaBrowser).getScraper('olx.ua');
+    const softSignLoc = await uaScraper.scrape({
+      domain: 'olx.ua',
+      location: 'ь' as LocationId,
+    });
+    assertIsError(softSignLoc);
+    expect(softSignLoc.error.message).toContain('Use a valid olx.ua location');
+
+    // Linear-time guard for direct searchPath() calls with huge slash/space runs.
+    const t0 = performance.now();
+    expect(ptConfig.urlPatterns.searchPath(`a${'/'.repeat(50_000)}b`, 'bike')).toBe('/ads/q-bike/');
+    expect(ptConfig.urlPatterns.searchPath(`a${' '.repeat(50_000)}b`, 'bike')).toBe('/ads/q-bike/');
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    expect(isDomainSupported('constructor')).toBe(false);
+    expect(isDomainSupported('__proto__')).toBe(false);
+    expect(() => getDomainConfig('constructor' as OlxDomain)).toThrow('Unsupported OLX domain');
+  });
+
+  it('fails fast on HTTP 404 search pages without waiting for cards even when distance is omitted', async () => {
+    mockPage.goto.mockResolvedValueOnce({
+      status: () => 404,
+      text: () => Promise.resolve('<html>Not found</html>'),
+    });
+
+    const result = await scraper.scrape({
+      ...search,
+      location: '\r\nnonexistent-city\r\n' as LocationId,
+    });
+
+    assertIsError(result);
+    expect(result.error.message).toContain('HTTP 404');
+    expect(result.error.message).toContain('"nonexistent-city"');
+    expect(result.error.message).not.toContain('\r');
+    expect(result.error.message).not.toContain('\n');
+    expect(mockPage.waitForSelector).not.toHaveBeenCalled();
+  });
+
+  it('fails with an actionable error instead of 0 results when OLX rejects region + distance', async () => {
+    mockPage.$$eval.mockResolvedValueOnce([]);
+    // OLX returns an SSR page whose __PRERENDERED_STATE__ omits listing.listing when
+    // search[dist] is paired with a region-only location (e.g. mazowieckie on olx.pl).
+    const errorHtml = prerendered({ categories: { list: {} } });
+    mockPage.goto.mockResolvedValueOnce({
+      status: () => 200,
+      text: () => Promise.resolve(errorHtml),
+    });
+
+    const result = await scraper.scrape({
+      ...search,
+      location: '\r\nmazowieckie\r\n' as LocationId,
+      query: 'rower',
+      distance: 30,
+    });
+
+    assertIsError(result);
+    expect(result.error.message).toContain('could not apply distance (30 km)');
+    expect(result.error.message).toContain('"mazowieckie"');
+    expect(result.error.message).not.toContain('\r');
+    expect(result.error.message).toContain('city-level location slug');
+  });
+
+  it('does not falsely trigger region+distance error on HTTP 200 when __PRERENDERED_STATE__ is absent', async () => {
+    mockPage.$$eval.mockResolvedValueOnce([]);
+    mockPage.$eval.mockResolvedValueOnce(0);
+    mockPage.goto.mockResolvedValueOnce({
+      status: () => 200,
+      text: () => Promise.resolve('<html><body>No state</body></html>'),
+    });
+
+    const result = await scraper.scrape({
+      ...search,
+      location: 'warszawa' as LocationId,
+      query: 'zzzznonexistent',
+      distance: 30,
+    });
+
+    assertIsSuccess(result);
+    expect(result.data.listings).toEqual([]);
+    expect(result.data.totalCount).toBe(0);
+  });
+
+  it('still returns empty results for a valid city + distance with 0 genuine matches', async () => {
+    mockPage.$$eval.mockResolvedValueOnce([]);
+    mockPage.$eval.mockResolvedValueOnce(0);
+    const emptyValidHtml = prerendered({
+      listing: { listing: { ads: [], totalElements: 0, params: { city_id: 17871, distance: 30 } } },
+    });
+    mockPage.goto.mockResolvedValueOnce({
+      status: () => 200,
+      text: () => Promise.resolve(emptyValidHtml),
+    });
+
+    const result = await scraper.scrape({
+      ...search,
+      location: 'warszawa' as LocationId,
+      query: 'zzzznonexistent',
+      distance: 30,
+    });
+
+    assertIsSuccess(result);
+    expect(result.data.listings).toEqual([]);
+    expect(result.data.totalCount).toBe(0);
   });
 
   it('aborts waiting on a shared category catalog fetch without breaking in-flight callers or cache-clear isolation', async () => {

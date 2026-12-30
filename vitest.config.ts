@@ -27,6 +27,7 @@ export default defineConfig({
         '**/*.test.ts',
         '**/*.spec.ts',
         'tests/**',
+        'scripts/**',
         'src/index.ts', // Entry point file
         'coverage/**'
       ],

@@ -33,6 +33,7 @@
     "type-check": "tsc --noEmit",
     "clean": "rm -rf dist coverage .tsbuildinfo",
     "ci": "npm run clean && npm run lint && npm run type-check && npm run test:coverage:working && npm run build",
+    "verify:live": "npm run build && node scripts/verify-live.mjs",
     "test:unit": "vitest --run src/core/types.test.ts src/core/tool-registry.test.ts",
     "test:tools": "vitest --run src/tools/",
     "test:working": "vitest --run --exclude \"**/server.test.ts\" --exclude \"**/olx-pt.scraper.test.ts\" --exclude \"**/olx-pl.scraper.test.ts\"",

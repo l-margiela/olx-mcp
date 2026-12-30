@@ -13,7 +13,9 @@ const olxFilterFields = {
     .int()
     .positive()
     .optional()
-    .describe('Radius in km around a city-level location'),
+    .describe(
+      'Radius in km around a city-level location (Portuguese district capitals like Lisboa, Porto, Guarda are resolved automatically to their city slugs on olx.pt)'
+    ),
   postedWithin: z
     .number()
     .finite()
@@ -47,12 +49,23 @@ export const SearchListingsArgsSchema = z
     domain: z.enum(OLX_DOMAINS),
     query: z.string().min(1).max(100).optional(),
     category: z.string().max(250).optional().describe('OLX category ID or path'),
-    location: z.string().max(200).optional(),
+    location: z
+      .string()
+      .max(200)
+      .optional()
+      .describe(
+        'City or region name/slug (e.g. "warszawa", "Lisboa", "София", "Київ"). Use a single city-level location when setting distance.'
+      ),
     minPrice: z.number().min(0).optional(),
     maxPrice: z.number().min(0).optional(),
     page: z.number().min(1).default(1),
     limit: z.number().min(1).max(50).default(20),
-    sortBy: z.enum(['relevance', 'date', 'price-asc', 'price-desc']).default('relevance'),
+    sortBy: z
+      .enum(['relevance', 'date', 'price-asc', 'price-desc'])
+      .default('relevance')
+      .describe(
+        'Sort order. Note: OLX pins promoted listings at the top regardless of sortBy; combine with excludePromoted: true when strict ordering matters.'
+      ),
     ...olxFilterFields,
   })
   .refine(data => !data.maxPrice || !data.minPrice || data.maxPrice >= data.minPrice, {

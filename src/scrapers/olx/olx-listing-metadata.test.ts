@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Response } from 'playwright';
 import type { ListingId } from '../../core/types.js';
@@ -10,6 +11,7 @@ import {
 import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
 import { OLXPLScraper } from './olx-pl.scraper.js';
 import { OLXPTScraper } from './olx-pt.scraper.js';
+import { extractListingPageMetadata } from './olx-listing-metadata.js';
 import { parseOlxState } from './olx-state.js';
 import { OlxScraperFactory } from './scraper.factory.js';
 
@@ -626,4 +628,206 @@ describe('OLX Poland listing metadata', () => {
       expect(() => ListingSchema.parse(result.data)).not.toThrow();
     }
   );
+
+  it('strips location-date bump suffixes, drops no_thumbnail relative image paths, and falls back to prerendered detail location', async () => {
+    const { browser } = createPlaywrightMocks();
+    ({ mockPage } = setupOLXScrapingMocks());
+    mockPage.$$eval.mockResolvedValueOnce([
+      {
+        title: 'Bicicleta PT',
+        price: '120 €',
+        location: 'Alhadas - Para o topo a 29 de dezembro de 2026',
+        imageUrl: '/app/static/media/no_thumbnail.15f456ec5.svg',
+        relativeUrl: '/d/anuncio/bicicleta-IDabc1.html',
+      },
+      {
+        title: 'Bicicleta RO',
+        price: '500 lei',
+        location: 'Targu-Mures - Reactualizat la 27 decembrie 2026',
+        imageUrl: 'https://ireland.apollo.olxcdn.com/v1/files/real-photo/image',
+        relativeUrl: '/d/anuncio/bicicleta-IDabc2.html',
+      },
+    ]);
+    const ptScraper = new OLXPTScraper(browser);
+    const searchRes = await ptScraper.scrape({ domain: 'olx.pt', query: 'bicicleta' });
+    assertIsSuccess(searchRes);
+
+    expect(searchRes.data.listings[0]).toMatchObject({
+      title: 'Bicicleta PT',
+      location: 'Alhadas',
+    });
+    expect(searchRes.data.listings[0]).not.toHaveProperty('imageUrl');
+    expect(searchRes.data.listings[1]).toMatchObject({
+      title: 'Bicicleta RO',
+      location: 'Targu-Mures',
+      imageUrl: 'https://ireland.apollo.olxcdn.com/v1/files/real-photo/image',
+    });
+
+    // When DOM map-aside-section yields "" (unhydrated "Localização" heading only),
+    // detail scraping falls back cleanly to ad.location.pathName from prerendered state.
+    const detailPtUrl = 'https://www.olx.pt/d/anuncio/bicicleta-IDabc1.html';
+    mockPage.url.mockReturnValue(detailPtUrl);
+    mockPage.$eval.mockImplementation(async (selector: string) => {
+      if (selector === '[data-testid="map-aside-section"]') return '';
+      if (selector === '[data-testid="offer_title"]') return 'Bicicleta PT';
+      if (selector === '[data-testid="ad-price-container"]') return '120 €';
+      if (selector === '[data-testid="ad_description"]') return 'Em bom estado';
+      return '';
+    });
+    withState({
+      ad: {
+        ad: {
+          url: detailPtUrl,
+          location: { pathName: 'Coimbra, Alhadas', cityName: 'Alhadas' },
+        },
+      },
+    });
+
+    const details = await ptScraper.getListingDetails('abc1' as ListingId, undefined, {
+      includeImages: false,
+      includeSellerInfo: false,
+    });
+    assertIsSuccess(details);
+    expect(details.data.location).toBe('Coimbra, Alhadas');
+    expect(details.data.description).toBe('Em bom estado');
+    expect(details.data).not.toHaveProperty('imageUrl');
+    expect(details.data).not.toHaveProperty('images');
+    expect(details.data).not.toHaveProperty('seller');
+  });
+
+  it('handles null prerendered state safely, omits hasSearchListingState in detail mode, and supports cityName/regionName fallbacks', () => {
+    const nullStateHtml = `<script id="olx-init-config">window.__PRERENDERED_STATE__= ${JSON.stringify('null')};</script>`;
+    const nullRes = extractListingPageMetadata(nullStateHtml, 'olx.pt', true, 'search');
+    expect(nullRes.metadataByUrl.size).toBe(0);
+    expect(nullRes.hasSearchListingState).toBeUndefined();
+
+    const arrayStateHtml = `<script id="olx-init-config">window.__PRERENDERED_STATE__= ${JSON.stringify('[]')};</script>`;
+    const arrayRes = extractListingPageMetadata(arrayStateHtml, 'olx.pt', true, 'search');
+    expect(arrayRes.hasSearchListingState).toBeUndefined();
+
+    const detailHtml = `<script id="olx-init-config">window.__PRERENDERED_STATE__= ${JSON.stringify(
+      JSON.stringify({
+        ad: {
+          ad: {
+            url: 'https://www.olx.pt/d/anuncio/item-ID1.html',
+            location: { cityName: '   Guarda   ' },
+          },
+        },
+        listing: { listing: { ads: [] } },
+      })
+    )};</script>`;
+    const detailRes = extractListingPageMetadata(detailHtml, 'olx.pt', true, 'detail');
+    expect(detailRes.hasSearchListingState).toBeUndefined();
+    expect(
+      detailRes.metadataByUrl.get('https://www.olx.pt/d/anuncio/item-ID1.html')?.location
+    ).toBe('Guarda');
+
+    const regionHtml = `<script id="olx-init-config">window.__PRERENDERED_STATE__= ${JSON.stringify(
+      JSON.stringify({
+        listing: {
+          listing: {
+            ads: [
+              {
+                url: 'https://www.olx.pt/d/anuncio/item-ID2.html',
+                location: { regionName: 'A'.repeat(250) },
+              },
+            ],
+          },
+        },
+      })
+    )};</script>`;
+    const regionRes = extractListingPageMetadata(regionHtml, 'olx.pt', true, 'search');
+    expect(regionRes.hasSearchListingState).toBe(true);
+    expect(
+      regionRes.metadataByUrl.get('https://www.olx.pt/d/anuncio/item-ID2.html')?.location
+    ).toHaveLength(200);
+  });
+
+  it('preserves multi-part place names without dates, strips NBSP/en-dash dates, falls back on date-only cards, and drops credentialed image URLs', async () => {
+    const { browser } = createPlaywrightMocks();
+    ({ mockPage } = setupOLXScrapingMocks());
+    mockPage.$$eval.mockResolvedValueOnce([
+      {
+        title: 'Place with dash',
+        price: '100 €',
+        location: 'Caldas da Rainha - Santo Onofre',
+        imageUrl: 'https://user:pass@cdn.olx.pt/photo.jpg',
+        relativeUrl: '/d/anuncio/place-ID11.html',
+      },
+      {
+        title: 'Place containing azi substring',
+        price: '110 €',
+        location: 'Kraków - Kazimierz',
+        imageUrl: '',
+        relativeUrl: '/d/anuncio/kazimierz-ID14.html',
+      },
+      {
+        title: 'RO place containing azi substring',
+        price: '115 €',
+        location: 'București - Bazilescu',
+        imageUrl: '',
+        relativeUrl: '/d/anuncio/bazilescu-ID15.html',
+      },
+      {
+        title: 'Adversarial ReDoS location',
+        price: '118 €',
+        location: `a -${' '.repeat(20_000)}x`,
+        imageUrl: '',
+        relativeUrl: '/d/anuncio/redos-ID16.html',
+      },
+      {
+        title: 'En-dash NBSP date',
+        price: '120 €',
+        location: 'Paranhos\u00A0–\u00A0Hoje às 00:13',
+        imageUrl: 'https://www.olx.pt/app/static/media/no_thumbnail.15f456ec5.svg',
+        relativeUrl: '/d/anuncio/date-ID12.html',
+      },
+      {
+        title: 'Date only',
+        price: '',
+        location: ' - Hoje às 00:13',
+        imageUrl: 'data:image/gif;base64,R0lGOD',
+        relativeUrl: '/d/anuncio/onlydate-ID13.html',
+      },
+    ]);
+    mockPage.goto.mockResolvedValueOnce({
+      status: () => 200,
+      text: () =>
+        Promise.resolve(
+          `<script id="olx-init-config">window.__PRERENDERED_STATE__= ${JSON.stringify(
+            JSON.stringify({
+              listing: {
+                listing: {
+                  ads: [
+                    {
+                      url: 'https://www.olx.pt/d/anuncio/onlydate-ID13.html',
+                      location: { pathName: 'Lisboa, Arroios' },
+                    },
+                  ],
+                },
+              },
+            })
+          )};</script>`
+        ),
+    });
+
+    const ptScraper = new OLXPTScraper(browser);
+    const start = performance.now();
+    const res = await ptScraper.scrape({ domain: 'olx.pt', query: 'bicicleta' });
+    expect(performance.now() - start).toBeLessThan(1000);
+    assertIsSuccess(res);
+
+    expect(res.data.listings[0]).toMatchObject({ location: 'Caldas da Rainha - Santo Onofre' });
+    expect(res.data.listings[0]).not.toHaveProperty('imageUrl');
+
+    expect(res.data.listings[1]).toMatchObject({ location: 'Kraków - Kazimierz' });
+    expect(res.data.listings[2]).toMatchObject({ location: 'București - Bazilescu' });
+    expect(res.data.listings[3]?.location?.length).toBeLessThanOrEqual(200);
+
+    expect(res.data.listings[4]).toMatchObject({ location: 'Paranhos' });
+    expect(res.data.listings[4]).not.toHaveProperty('imageUrl');
+
+    expect(res.data.listings[5]).toMatchObject({ location: 'Lisboa, Arroios' });
+    expect(res.data.listings[5]).not.toHaveProperty('imageUrl');
+  });
 });

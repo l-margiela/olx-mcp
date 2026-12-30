@@ -18,6 +18,7 @@ interface OlxAdParam {
 interface OlxAd {
   url?: unknown;
   externalUrl?: unknown;
+  location?: { pathName?: unknown; cityName?: unknown; regionName?: unknown };
   price?: {
     free?: unknown;
     regularPrice?: { value?: unknown; currencyCode?: unknown; negotiable?: unknown };
@@ -53,7 +54,7 @@ const readString = (value: unknown) =>
 
 const readBoundedString = (value: unknown, maxLength = MAX_ATTRIBUTE_TEXT_LENGTH) => {
   const str = readString(value);
-  return str !== undefined ? str.slice(0, maxLength) : undefined;
+  return str !== undefined ? str.trim().slice(0, maxLength) : undefined;
 };
 
 const readBoolean = (value: unknown) => (typeof value === 'boolean' ? value : undefined);
@@ -180,6 +181,7 @@ interface SlotPromotion {
 
 interface AccumulatedMatch {
   metadata: ListingMetadata;
+  location?: string | undefined;
   canonical?: ListingMetadataMatch['canonical'];
   promotedValues: Set<boolean>;
   slots: SlotPromotion[];
@@ -191,6 +193,7 @@ function accumulateMatch(
   entryUrl: URL,
   metadata: ListingMetadata,
   searchReason: string | undefined,
+  location?: string,
   canonical?: ListingMetadataMatch['canonical']
 ): void {
   const existing = entries.get(pathKey);
@@ -200,6 +203,7 @@ function accumulateMatch(
     slots: [],
   };
   acc.metadata = { ...acc.metadata, ...metadata };
+  if (location) acc.location = location;
   if (canonical) acc.canonical = canonical;
   if (metadata.isPromoted !== undefined) {
     acc.promotedValues.add(metadata.isPromoted);
@@ -212,9 +216,22 @@ function accumulateMatch(
   entries.set(pathKey, acc);
 }
 
+function buildListingMatch(
+  metadata: ListingMetadata,
+  location: string | undefined,
+  canonical: ListingMetadataMatch['canonical']
+): ListingMetadataMatch {
+  return {
+    metadata,
+    ...(location ? { location } : {}),
+    ...(canonical ? { canonical } : {}),
+  };
+}
+
 function recordUnambiguousSlots(
   metadataByUrl: Map<string, ListingMetadataMatch>,
   baseMetadata: ListingMetadata,
+  location: string | undefined,
   canonical: ListingMetadataMatch['canonical'],
   slots: readonly SlotPromotion[],
   keyOf: (slot: SlotPromotion) => string | undefined
@@ -231,7 +248,7 @@ function recordUnambiguousSlots(
     if (values.size !== 1) continue;
     const [isPromoted] = values;
     const metadata: ListingMetadata = { ...baseMetadata, isPromoted };
-    metadataByUrl.set(key, canonical ? { metadata, canonical } : { metadata });
+    metadataByUrl.set(key, buildListingMatch(metadata, location, canonical));
   }
 }
 
@@ -252,16 +269,30 @@ export function lookupListingMetadata(
   return metadataByUrl.get(pathKey);
 }
 
-export function extractListingMetadataByUrl(
+export interface ParsedListingPageMetadata {
+  readonly metadataByUrl: ReadonlyMap<string, ListingMetadataMatch>;
+  /**
+   * Present on search pages when `window.__PRERENDERED_STATE__` was parsed:
+   * `true` when OLX returned a valid `listing.listing` slice (even with 0 matches),
+   * `false` when OLX rejected the location/filter combination (e.g. region + distance).
+   */
+  readonly hasSearchListingState?: boolean | undefined;
+}
+
+export function extractListingPageMetadata(
   html: string,
   domain: OlxDomain,
   includeSellerInfo = true,
   mode?: ListingMetadataMode
-): ReadonlyMap<string, ListingMetadataMatch> {
+): ParsedListingPageMetadata {
   const config = getDomainConfig(domain);
-  const state = parseOlxState(html) as OlxListingState | undefined;
+  const state = parseOlxState(html) as OlxListingState | null | undefined;
   const searchAds = state?.listing?.listing?.ads;
   const isSearch = mode !== undefined ? mode === 'search' : Array.isArray(searchAds);
+  const hasSearchListingState =
+    isSearch && state !== null && typeof state === 'object' && !Array.isArray(state)
+      ? Array.isArray(searchAds)
+      : undefined;
   const ads = isSearch ? (Array.isArray(searchAds) ? searchAds : []) : [state?.ad?.ad];
   const accumulated = new Map<string, AccumulatedMatch>();
 
@@ -278,7 +309,11 @@ export function extractListingMetadataByUrl(
     const key = `${url.origin}${url.pathname}`;
     const metadata = readMetadata(ad, config, includeSellerInfo);
     const searchReason = readString(ad.searchReason);
-    accumulateMatch(accumulated, key, url, metadata, searchReason);
+    const location =
+      readBoundedString(ad.location?.pathName, 200) ??
+      readBoundedString(ad.location?.cityName, 200) ??
+      readBoundedString(ad.location?.regionName, 200);
+    accumulateMatch(accumulated, key, url, metadata, searchReason, location);
 
     // Partner search cards can link directly to the external ad.
     if (!isSearch || typeof ad.externalUrl !== 'string') continue;
@@ -298,7 +333,15 @@ export function extractListingMetadataByUrl(
         expectedId && url.origin === config.baseUrl && !url.username && !url.password
           ? { url: key, expectedId }
           : undefined;
-      accumulateMatch(accumulated, externalKey, external, metadata, searchReason, canonical);
+      accumulateMatch(
+        accumulated,
+        externalKey,
+        external,
+        metadata,
+        searchReason,
+        location,
+        canonical
+      );
     } catch {
       // The associated OLX URL is still usable.
     }
@@ -308,26 +351,36 @@ export function extractListingMetadataByUrl(
   for (const [pathKey, acc] of accumulated) {
     const baseMetadata: ListingMetadata =
       acc.promotedValues.size > 1 ? { ...acc.metadata, isPromoted: true } : acc.metadata;
-    metadataByUrl.set(
-      pathKey,
-      acc.canonical
-        ? { metadata: baseMetadata, canonical: acc.canonical }
-        : { metadata: baseMetadata }
-    );
+    metadataByUrl.set(pathKey, buildListingMatch(baseMetadata, acc.location, acc.canonical));
 
     if (acc.promotedValues.size > 1) {
       recordUnambiguousSlots(
         metadataByUrl,
         baseMetadata,
+        acc.location,
         acc.canonical,
         acc.slots,
         s => s.exactKey
       );
-      recordUnambiguousSlots(metadataByUrl, baseMetadata, acc.canonical, acc.slots, s =>
-        s.searchReason ? `${pathKey}#${s.searchReason}` : undefined
+      recordUnambiguousSlots(
+        metadataByUrl,
+        baseMetadata,
+        acc.location,
+        acc.canonical,
+        acc.slots,
+        s => (s.searchReason ? `${pathKey}#${s.searchReason}` : undefined)
       );
     }
   }
 
-  return metadataByUrl;
+  return { metadataByUrl, hasSearchListingState };
+}
+
+export function extractListingMetadataByUrl(
+  html: string,
+  domain: OlxDomain,
+  includeSellerInfo = true,
+  mode?: ListingMetadataMode
+): ReadonlyMap<string, ListingMetadataMatch> {
+  return extractListingPageMetadata(html, domain, includeSellerInfo, mode).metadataByUrl;
 }
