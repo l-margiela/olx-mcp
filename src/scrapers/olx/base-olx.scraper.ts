@@ -55,6 +55,8 @@ export interface ListingMetadataMatch {
 
 export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, SearchResult> {
   private static readonly URL_CACHE_LIMIT = 2000;
+  /** Ids as they appear in listing URLs, unlike the wider set the tool schema accepts. */
+  private static readonly EMBEDDED_ID = /^[A-Za-z0-9]+$/;
   private static readonly LOCATION_PATH = /^[\p{L}\p{N}][\p{L}\p{N} ._'’ʼ-]*$/u;
 
   protected readonly domainConfig: DomainConfig;
@@ -614,33 +616,30 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     options: ListingDetailsOptions = {}
   ): Promise<Listing> {
     return await this.withPage(async page => {
-      let finalUrl = '';
-
-      // First check if we have the URL cached from a previous search
-      const cachedTarget = this.getCachedUrl(listingId);
-      if (cachedTarget) {
-        finalUrl = cachedTarget.url;
-      } else {
-        // If not cached, try to find the listing through search
-        finalUrl = await this.findListingUrl(listingId, page);
-      }
-
-      if (!finalUrl) {
-        throw new Error(
-          `Listing with ID ${listingId} not found. Try searching first to cache the URL.`
-        );
+      // First check if we have the URL cached from a previous search or lookup
+      let target = this.getCachedUrl(listingId);
+      if (!target) {
+        const url = await this.findListingUrl(listingId, page);
+        if (!url) {
+          throw new Error(
+            `Listing with ID ${listingId} not found. Try searching first to cache the URL.`
+          );
+        }
+        target = { url };
+        this.rememberUrl(listingId, target);
       }
 
       // Navigate to the listing page
-      const response = await page.goto(finalUrl, { waitUntil: 'networkidle' });
+      const response = await page.goto(target.url, { waitUntil: 'networkidle' });
 
       if (signal?.aborted) {
         throw new Error('Operation cancelled');
       }
+      this.assertListingResponse(listingId, response);
 
       const detailUrl = new URL(page.url());
       const resolvedId = BaseOlxScraper.parseListingId(detailUrl.pathname);
-      const expectedId = cachedTarget?.expectedId;
+      const { expectedId } = target;
       if (
         detailUrl.origin !== this.domainConfig.baseUrl ||
         detailUrl.username !== '' ||
@@ -678,8 +677,7 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         ]);
       // Cards without an embedded ID use a cached link to reach the actual ad.
       const followsCachedLink =
-        cachedTarget !== undefined &&
-        BaseOlxScraper.parseListingId(cachedTarget.url) === undefined &&
+        BaseOlxScraper.parseListingId(target.url) === undefined &&
         detailUrl.origin === this.domainConfig.baseUrl;
       const metadataMatch =
         resolvedId === (expectedId ?? listingId) || followsCachedLink
@@ -698,19 +696,77 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         // than empty so callers can tell "opted out" from "none found".
         ...(includeImages && images[0] ? { imageUrl: images[0] } : {}),
         ...(includeImages && images.length > 0 ? { images } : {}),
-        url: finalUrl,
+        url: target.url,
         ...(seller ? { seller } : {}),
         ...metadataMatch?.metadata,
       };
     }, signal);
   }
 
-  /**
-   * Fallback for an id that was never seen by a search: look it up through the
-   * domain's own listing search. The id is encoded rather than slugified, since
-   * it is case-sensitive.
-   */
+  /** Finds the URL of an id that was never seen by a search, or '' if there is none. */
   protected async findListingUrl(listingId: ListingId, page: Page): Promise<string> {
+    return (
+      (await this.resolveDetailUrl(listingId, page)) ||
+      (await this.searchForListingUrl(listingId, page))
+    );
+  }
+
+  /**
+   * OLX routes detail pages by the id alone and redirects any other slug to the
+   * canonical URL. The placeholder slug is required: without one OLX answers 200
+   * for every id, existing or not. With it, an HTTP error is authoritative, so it
+   * is reported as is rather than followed by a search.
+   */
+  private async resolveDetailUrl(listingId: ListingId, page: Page): Promise<string> {
+    if (!BaseOlxScraper.EMBEDDED_ID.test(listingId)) return '';
+    const { baseUrl, urlPatterns } = this.domainConfig;
+
+    // Redirects are settled once the navigation commits, and the caller loads the
+    // page properly afterwards, so there is no need to wait for content.
+    const response = await page
+      .goto(`${baseUrl}${urlPatterns.detailPathPrefix}x-ID${listingId}.html`, {
+        waitUntil: 'commit',
+        timeout: 15000,
+      })
+      .catch(() => null);
+    if (!response) return '';
+    this.assertListingResponse(listingId, response);
+
+    const url = new URL(page.url());
+    return this.allowsListingNavigation(url) &&
+      BaseOlxScraper.parseListingId(url.pathname) === listingId
+      ? url.href
+      : '';
+  }
+
+  /** Throws on an HTTP error, whose page would otherwise parse as an empty listing. */
+  private assertListingResponse(listingId: ListingId, response: Response | null): void {
+    const status = response?.status?.();
+    if (status === undefined || status < 400) return;
+
+    const { domain } = this.domainConfig;
+    // OLX answers 404 for an id it does not know and 410 for an expired ad.
+    if (status === 404 || status === 410) {
+      throw new NonRetryableError(
+        `Listing with ID ${listingId} not found on ${domain} (HTTP ${status}). ` +
+          `It may have expired or been removed.`
+      );
+    }
+    // Retrying while blocked only prolongs the block.
+    if (status === 403 || status === 429) {
+      throw new NonRetryableError(
+        `${domain} refused the request for listing ${listingId} (HTTP ${status}), ` +
+          `likely because of rate limiting. Try again later.`
+      );
+    }
+    throw new Error(`${domain} returned HTTP ${status} for listing ${listingId}`);
+  }
+
+  /**
+   * Looks the id up through the domain's own listing search. The id is encoded
+   * rather than slugified, since it is case-sensitive.
+   */
+  private async searchForListingUrl(listingId: ListingId, page: Page): Promise<string> {
     const listingPath = this.domainConfig.urlPatterns.searchPath();
     // The id reaches us from the client, so it is encoded for the path and
     // matched as a literal in the selector rather than spliced into either.

@@ -242,7 +242,7 @@ Show me details for listing "XYZ789" from OLX Poland including images?
 
 Search results and listing details include `hasShipping` across all supported domains when OLX reports whether OLX shipping/delivery is available. An omitted field means the status is unknown.
 
-Use the `id` from `searchListings` as `listingId` in `getListingDetails` in the same MCP session so the server can reuse the full listing URL.
+Use the `id` from `searchListings` as `listingId` in `getListingDetails`. A prior search is not required: the ID from any OLX listing URL works too (`JK5HG` in `https://www.olx.pt/d/anuncio/...-IDJK5HG.html`). The exceptions are partner listings (such as OTOMOTO or Standvirtual) and cards without an ID in their URL, whose `id` only resolves in the MCP session that returned it.
 
 Listings include additional structured fields when available on the domain.
 

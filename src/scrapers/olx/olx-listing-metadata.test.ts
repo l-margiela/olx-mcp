@@ -255,7 +255,12 @@ describe('OLX Poland listing metadata', () => {
     assertIsError(result);
     expect(result.error.message).toContain('Listing with ID 6IloAr not found');
     const detailAttempts = mockPage.goto.mock.calls.slice(1).map(([url]) => url);
-    expect(new Set(detailAttempts)).toEqual(new Set(['https://www.olx.pl/oferty/q-6IloAr/']));
+    expect(new Set(detailAttempts)).toEqual(
+      new Set([
+        'https://www.olx.pl/d/oferta/x-ID6IloAr.html',
+        'https://www.olx.pl/oferty/q-6IloAr/',
+      ])
+    );
   });
 
   it.each([true, false])('respects includeSellerInfo=%s on details', async includeSellerInfo => {

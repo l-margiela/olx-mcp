@@ -254,15 +254,15 @@ describe('OLXPTScraper', () => {
       await scraper.getListingDetails(listingId);
 
       const calls = verifyPlaywrightCalls();
-      // Two navigations happen for an uncached id: the fallback search
-      // lookup, then the listing page itself.
-      expect(calls.gotoCalledWith).toHaveLength(2);
+      // Three navigations happen for an uncached id: the direct lookup, which
+      // gets no response here, the fallback search, then the listing page itself.
+      expect(calls.gotoCalledWith).toHaveLength(3);
 
-      const [gotoCall] = calls.gotoCalledWith;
-      const url = gotoCall![0] as string;
-      expect(url).toContain('q-XYZ789');
+      const [directCall, searchCall] = calls.gotoCalledWith;
+      expect(directCall![0]).toBe('https://www.olx.pt/d/anuncio/x-IDXYZ789.html');
+      expect(searchCall![0]).toContain('q-XYZ789');
 
-      const [listingCall] = calls.gotoCalledWith[1]!;
+      const [listingCall] = calls.gotoCalledWith[2]!;
       expect(listingCall).toBe('https://www.olx.pt/anuncios/test-listing-IDXYZ789.html');
     });
   });
