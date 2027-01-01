@@ -29,7 +29,6 @@ export const createMockListing = (overrides: Partial<Listing> = {}): Listing => 
   description: 'Test description',
   seller: {
     name: 'Test Seller',
-    verified: true,
     memberSince: new Date('2022-01-01'),
   },
   ...overrides,
@@ -59,7 +58,6 @@ export const createMockSearchFilters = (overrides: Partial<SearchFilters> = {}):
 export const createMockSellerInfo = (overrides: Partial<SellerInfo> = {}): SellerInfo => ({
   name: 'Test Seller',
   phone: '+351 123 456 789',
-  verified: true,
   memberSince: new Date('2022-01-01'),
   ...overrides,
 });
@@ -103,6 +101,23 @@ export const withTimeout = <T>(promise: Promise<T>, ms: number): Promise<T> =>
     ),
   ]);
 
+/**
+ * Runs `operation` on a fake clock, so retry backoff is still waited for but takes
+ * no real time. Only for operations whose other steps are mocked.
+ */
+export const withSimulatedTime = async <T>(operation: () => Promise<T>): Promise<T> => {
+  vi.useFakeTimers();
+  try {
+    const pending = operation();
+    // The caller sees a rejection through the returned promise, after the timers ran.
+    pending.catch(() => {});
+    await vi.runAllTimersAsync();
+    return await pending;
+  } finally {
+    vi.useRealTimers();
+  }
+};
+
 // Mock browser utilities
 export interface MockPage {
   goto: MockedFunction<Page['goto']>;
@@ -111,6 +126,7 @@ export interface MockPage {
   $eval: MockedFunction<Page['$eval']>;
   $$eval: MockedFunction<Page['$$eval']>;
   waitForSelector: MockedFunction<Page['waitForSelector']>;
+  waitForLoadState: MockedFunction<Page['waitForLoadState']>;
   close: MockedFunction<Page['close']>;
   url: MockedFunction<() => string>;
   setDefaultTimeout: MockedFunction<Page['setDefaultTimeout']>;
@@ -149,6 +165,7 @@ export const createMockPage = (overrides: Partial<MockPage> = {}): MockPage =>
     $eval: vi.fn().mockRejectedValue(new Error('No element matches selector')),
     $$eval: vi.fn().mockResolvedValue([]),
     waitForSelector: vi.fn().mockResolvedValue(createMockElementHandle()),
+    waitForLoadState: vi.fn().mockResolvedValue(undefined),
     close: vi.fn().mockResolvedValue(undefined),
     url: vi.fn().mockReturnValue('https://olx.pt'),
     setDefaultTimeout: vi.fn(),
@@ -220,7 +237,6 @@ export const generateMockListings = (count: number): Listing[] => {
     description: `Description for ${titles[index % titles.length]}`,
     seller: {
       name: `Seller ${index + 1}`,
-      verified: Math.random() > 0.5,
       memberSince: new Date(Date.now() - Math.floor(Math.random() * 365) * 24 * 60 * 60 * 1000),
     },
   }));

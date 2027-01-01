@@ -33,14 +33,13 @@ jobs:
     - name: Run linting
       run: npm run lint
 
-    - name: Run type checking
-      run: npm run type-check
-
-    - name: Run stable tests
-      run: npm run test:coverage:working
-
+    # tsc type-checks while it emits, so a separate type-check step would only
+    # compile the same sources twice.
     - name: Run build
       run: npm run build
+
+    - name: Run tests
+      run: npm run test:coverage
 
     - name: Upload test coverage
       uses: codecov/codecov-action@v3

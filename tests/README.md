@@ -52,9 +52,6 @@ npm run test:coverage
 # Run tests in watch mode
 npm run test:watch
 
-# Run only working tests (excludes complex server/scraper tests)
-npm run test:working
-
 # Run unit tests only
 npm run test:unit
 
@@ -69,7 +66,8 @@ Coverage reports are generated using V8 coverage provider and include:
 - Function coverage
 - Line coverage
 
-Coverage thresholds are set to 80% for all metrics.
+Coverage thresholds of 80% are written in `vitest.config.ts`, but they sit under a `global`
+key that Vitest reads as a file glob, so they are not enforced.
 
 ## Test Configuration
 
@@ -136,7 +134,6 @@ const mockListing = createMockListing({
   price: '800€',
   seller: {
     name: 'John Doe',
-    verified: true,
   },
 });
 ```

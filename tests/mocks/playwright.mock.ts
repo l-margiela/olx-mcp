@@ -172,9 +172,6 @@ export const setupOLXScrapingMocks = () => {
     if (selector.includes('[data-testid="pagination-forward"]')) {
       return Promise.resolve(createMockElementHandle() as unknown as ElementHandle<HTMLElement>);
     }
-    if (selector.includes('[data-testid="trader-title"]')) {
-      return Promise.resolve(createMockElementHandle() as unknown as ElementHandle<HTMLElement>);
-    }
     return Promise.resolve(null);
   });
 

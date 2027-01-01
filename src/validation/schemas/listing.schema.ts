@@ -1,20 +1,22 @@
 import { z } from 'zod';
 import { OLX_DOMAINS, OLX_SEARCH_CONDITIONS } from '../../core/types.js';
 
-const attributeValueSchema = z.string().min(1).max(100);
+// Built per use: zod-to-json-schema turns a shared instance into a $ref, which is longer than the
+// schema it points to and has to be resolved by every client.
+const attributeValueSchema = () => z.string().min(1).max(100);
 
 const olxFilterFields = {
-  shippingOnly: z.boolean().optional().describe('Only show listings with OLX shipping/delivery'),
-  photosOnly: z.boolean().optional().describe('Only show listings with photos'),
+  shippingOnly: z.boolean().optional().describe('Only listings with OLX shipping/delivery'),
+  photosOnly: z.boolean().optional().describe('Only listings with photos'),
   condition: z.enum(OLX_SEARCH_CONDITIONS).optional().describe('Item condition where available'),
-  sellerType: z.enum(['private', 'business']).optional().describe('Seller type'),
+  sellerType: z.enum(['private', 'business']).optional(),
   distance: z
     .number()
     .int()
     .positive()
     .optional()
     .describe(
-      'Radius in km around a city-level location (Portuguese district capitals like Lisboa, Porto, Guarda are resolved automatically to their city slugs on olx.pt)'
+      'Radius in km around a city-level location. On olx.pt, district capitals such as Lisboa, Porto and Guarda also work.'
     ),
   postedWithin: z
     .number()
@@ -33,7 +35,7 @@ const olxFilterFields = {
   attributes: z
     .record(
       z.string().min(1).max(100),
-      z.union([attributeValueSchema, z.array(attributeValueSchema).min(1).max(50)])
+      z.union([attributeValueSchema(), z.array(attributeValueSchema()).min(1).max(50)])
     )
     .refine(record => Object.keys(record).length <= 50, {
       message: 'At most 50 attribute filters are allowed',
@@ -54,7 +56,7 @@ export const SearchListingsArgsSchema = z
       .max(200)
       .optional()
       .describe(
-        'City or region name/slug (e.g. "warszawa", "Lisboa", "София", "Київ"). Use a single city-level location when setting distance.'
+        'One city or region name/slug (e.g. "warszawa", "Lisboa", "София", "Київ"). Must be a city when distance is set.'
       ),
     minPrice: z.number().min(0).optional(),
     maxPrice: z.number().min(0).optional(),
@@ -64,7 +66,7 @@ export const SearchListingsArgsSchema = z
       .enum(['relevance', 'date', 'price-asc', 'price-desc'])
       .default('relevance')
       .describe(
-        'Sort order. Note: OLX pins promoted listings at the top regardless of sortBy; combine with excludePromoted: true when strict ordering matters.'
+        'OLX pins promoted listings at the top regardless of sortBy; add excludePromoted: true for strict ordering.'
       ),
     ...olxFilterFields,
   })
@@ -104,23 +106,6 @@ export const GetListingDetailsArgsSchema = z.object({
 });
 
 export type GetListingDetailsArgs = z.infer<typeof GetListingDetailsArgsSchema>;
-
-export const GetCategoriesArgsSchema = z.object({
-  parentId: z.string().optional(),
-  includeSubcategories: z.boolean().default(true),
-  maxDepth: z.number().min(1).max(3).default(2),
-});
-
-export type GetCategoriesArgs = z.infer<typeof GetCategoriesArgsSchema>;
-
-export const GetLocationsArgsSchema = z.object({
-  searchTerm: z.string().optional(),
-  parentId: z.string().optional(),
-  type: z.enum(['district', 'municipality', 'parish']).optional(),
-  limit: z.number().min(1).max(100).default(20),
-});
-
-export type GetLocationsArgs = z.infer<typeof GetLocationsArgsSchema>;
 
 export const ListingSchema = z.object({
   id: z.string(),
@@ -163,46 +148,7 @@ export const ListingSchema = z.object({
     .object({
       name: z.string().optional(),
       phone: z.string().optional(),
-      verified: z.boolean().optional(),
       memberSince: z.date().optional(),
     })
     .optional(),
-});
-
-export const SearchResultSchema = z.object({
-  listings: z.array(ListingSchema),
-  totalCount: z.number().min(0),
-  currentPage: z.number().min(1),
-  totalPages: z.number().min(1),
-  hasNextPage: z.boolean(),
-});
-
-export const CategorySchema: z.ZodType<{
-  id: string;
-  name: string;
-  slug: string;
-  parentId?: string | undefined;
-  subcategories?:
-    | {
-        id: string;
-        name: string;
-        slug: string;
-        parentId?: string | undefined;
-        subcategories?: any;
-      }[]
-    | undefined;
-}> = z.object({
-  id: z.string(),
-  name: z.string(),
-  slug: z.string(),
-  parentId: z.string().optional(),
-  subcategories: z.array(z.lazy(() => CategorySchema)).optional(),
-});
-
-export const LocationSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  slug: z.string(),
-  parentId: z.string().optional(),
-  type: z.enum(['district', 'municipality', 'parish']),
 });

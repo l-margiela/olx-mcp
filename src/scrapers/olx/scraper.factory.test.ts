@@ -128,46 +128,19 @@ describe('OlxScraperFactory', () => {
     });
   });
 
-  describe('hasScraper', () => {
-    it('should return false for uncreated scrapers', () => {
-      expect(factory.hasScraper('olx.pt')).toBe(false);
-      expect(factory.hasScraper('olx.pl')).toBe(false);
-    });
-
-    it('should return true for created scrapers', () => {
-      factory.createScraper('olx.pt');
-
-      expect(factory.hasScraper('olx.pt')).toBe(true);
-      expect(factory.hasScraper('olx.pl')).toBe(false);
-    });
-
-    it('should work for all domains', () => {
-      const domains: OlxDomain[] = ['olx.pt', 'olx.pl', 'olx.bg', 'olx.ro', 'olx.ua'];
-
-      domains.forEach((domain, index) => {
-        if (index < 3) {
-          factory.createScraper(domain);
-          expect(factory.hasScraper(domain)).toBe(true);
-        } else {
-          expect(factory.hasScraper(domain)).toBe(false);
-        }
-      });
-    });
-  });
-
   describe('clearCache', () => {
     it('should clear all cached scrapers', () => {
       factory.createScraper('olx.pt');
       factory.createScraper('olx.pl');
 
       expect(factory.getAllScrapers().size).toBe(2);
-      expect(factory.hasScraper('olx.pt')).toBe(true);
+      expect(factory.getAllScrapers().has('olx.pt')).toBe(true);
 
       factory.clearCache();
 
       expect(factory.getAllScrapers().size).toBe(0);
-      expect(factory.hasScraper('olx.pt')).toBe(false);
-      expect(factory.hasScraper('olx.pl')).toBe(false);
+      expect(factory.getAllScrapers().has('olx.pt')).toBe(false);
+      expect(factory.getAllScrapers().has('olx.pl')).toBe(false);
     });
 
     it('should allow creating new scrapers after clear', () => {
@@ -230,7 +203,7 @@ describe('OlxScraperFactory', () => {
 
       // Should still only have one instance
       expect(factory.getAllScrapers().size).toBe(1);
-      expect(factory.hasScraper(domain)).toBe(true);
+      expect(factory.getAllScrapers().has(domain)).toBe(true);
     });
 
     it('should handle multiple domains efficiently', () => {
@@ -246,7 +219,7 @@ describe('OlxScraperFactory', () => {
       // Should have exactly one scraper per domain
       expect(factory.getAllScrapers().size).toBe(domains.length);
       domains.forEach(domain => {
-        expect(factory.hasScraper(domain)).toBe(true);
+        expect(factory.getAllScrapers().has(domain)).toBe(true);
       });
     });
   });

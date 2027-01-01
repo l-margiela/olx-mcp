@@ -15,6 +15,7 @@ import {
   createMockSearchFilters,
   assertIsSuccess,
   assertIsError,
+  withSimulatedTime,
   withTimeout,
 } from '../../../tests/utils/test-helpers.js';
 import { createMockAbortSignal } from '../../../tests/mocks/mcp.mock.js';
@@ -211,15 +212,10 @@ describe('OLXPTScraper', () => {
       assertIsSuccess(result);
       expect(result.data.seller).toBeUndefined();
       expect(result.data.images).toBeDefined();
-      // Neither the seller name ($eval) nor the verified badge ($) was queried.
       const sellerNameQueries = mockPage.$eval.mock.calls.filter(([selector]) =>
         String(selector).includes('user-profile-user-name')
       );
-      const sellerVerifiedQueries = mockPage.$.mock.calls.filter(([selector]) =>
-        String(selector).includes('trader-title')
-      );
       expect(sellerNameQueries).toHaveLength(0);
-      expect(sellerVerifiedQueries).toHaveLength(0);
     });
 
     it('should skip both optional parts when both flags are false', async () => {
@@ -245,8 +241,8 @@ describe('OLXPTScraper', () => {
 
       assertIsSuccess(result);
       expect(result.data.seller).toBeDefined();
-      expect(result.data.seller?.name).toBe('John Seller');
-      expect(result.data.seller?.verified).toBe(true);
+      // Name only: OLX publishes nothing that says whether a seller is verified.
+      expect(result.data.seller).toEqual({ name: 'John Seller' });
     });
 
     it('should construct correct listing URL', async () => {
@@ -272,7 +268,7 @@ describe('OLXPTScraper', () => {
       setupNetworkErrorMocks();
       const filters = createMockSearchFilters();
 
-      const result = await scraper.scrape(filters);
+      const result = await withSimulatedTime(() => scraper.scrape(filters));
 
       assertIsError(result);
       expect(result.error.message).toContain('Network error');
@@ -284,12 +280,12 @@ describe('OLXPTScraper', () => {
       const filters = createMockSearchFilters();
 
       // Mock will fail all attempts
-      const result = await scraper.scrape(filters);
+      const result = await withSimulatedTime(() => scraper.scrape(filters));
 
       assertIsError(result);
-      // Verify retries were attempted (3 retries + 1 initial = 4 total attempts)
+      // `retries: 3` is the total number of attempts
       const calls = verifyPlaywrightCalls();
-      expect(calls.gotoCalledWith.length).toBeGreaterThanOrEqual(1);
+      expect(calls.gotoCalledWith).toHaveLength(3);
     });
 
     it('should handle timeout scenarios', async () => {
@@ -298,8 +294,8 @@ describe('OLXPTScraper', () => {
       const filters = createMockSearchFilters();
 
       // Use withTimeout to test timeout behavior
-      await expect(withTimeout(scraper.scrape(filters), 1000)).rejects.toThrow(
-        'Timeout after 1000ms'
+      await withSimulatedTime(() =>
+        expect(withTimeout(scraper.scrape(filters), 1000)).rejects.toThrow('Timeout after 1000ms')
       );
     });
 
@@ -499,7 +495,7 @@ describe('OLXPTScraper', () => {
       setupNetworkErrorMocks();
       const filters = createMockSearchFilters();
 
-      const result = await scraper.scrape(filters);
+      const result = await withSimulatedTime(() => scraper.scrape(filters));
 
       assertIsError(result);
 

@@ -113,6 +113,26 @@ function readConditionFromLabel(
   return Object.hasOwn(conditionLabels, lower) ? conditionLabels[lower] : undefined;
 }
 
+/** Drops the attribute that `condition` was read from, as it would repeat the same value. */
+function withoutConditionAttribute(
+  attributes: ListingAttribute[] | undefined,
+  condition: string | undefined
+): ListingAttribute[] | undefined {
+  const rest = attributes?.filter(
+    ({ key, value }) => !((key === 'state' || key === 'condition') && value === condition)
+  );
+  return rest?.length ? rest : undefined;
+}
+
+// The size OLX itself requests for the image on a search card.
+const CARD_IMAGE_SIZE = ';s=216x152;q=50';
+
+/** Thumbnail URL of the ad's first photo. */
+function readThumbnail(photos: unknown): string | undefined {
+  const photo = Array.isArray(photos) ? readString(photos[0]) : undefined;
+  return photo?.replace(/;s=\d+x\d+$/, CARD_IMAGE_SIZE);
+}
+
 function readMetadata(
   ad: OlxAd,
   config: DomainConfig,
@@ -127,7 +147,10 @@ function readMetadata(
   const vehicleCondition = readString(
     attributes?.find(attribute => attribute.key === 'condition')?.value
   );
-  const conditionLabel = readString(ad.itemCondition);
+  const condition =
+    itemState ??
+    vehicleCondition ??
+    readConditionFromLabel(readString(ad.itemCondition), config.conditionLabels);
   const baseAmount = ad.payAndShip?.deliveryPrice?.baseAmount;
   const cents = baseAmount?.cents;
   const baseCurrency = readString(baseAmount?.currency);
@@ -148,10 +171,7 @@ function readMetadata(
     priceValue: priceValue ?? (ad.price?.free === true ? 0 : undefined),
     currency: readString(price?.currencyCode),
     negotiable: readBoolean(price?.negotiable),
-    condition:
-      itemState ??
-      vehicleCondition ??
-      readConditionFromLabel(conditionLabel, config.conditionLabels),
+    condition,
     createdAt: readDate(ad.createdTime),
     refreshedAt: readDate(ad.lastRefreshTime),
     expiresAt: readDate(ad.validToTime),
@@ -166,7 +186,7 @@ function readMetadata(
       Array.isArray(ad.photos) && ad.photos.every(photo => readString(photo))
         ? ad.photos.length
         : undefined,
-    attributes,
+    attributes: withoutConditionAttribute(attributes, condition),
   };
   return Object.fromEntries(Object.entries(metadata).filter(([, value]) => value !== undefined));
 }
@@ -179,10 +199,12 @@ interface SlotPromotion {
   readonly isPromoted: boolean;
 }
 
+/** What a match carries besides metadata. Holds only the keys that have a value. */
+type MatchExtras = Omit<ListingMetadataMatch, 'metadata'>;
+
 interface AccumulatedMatch {
   metadata: ListingMetadata;
-  location?: string | undefined;
-  canonical?: ListingMetadataMatch['canonical'];
+  extras: MatchExtras;
   promotedValues: Set<boolean>;
   slots: SlotPromotion[];
 }
@@ -193,18 +215,17 @@ function accumulateMatch(
   entryUrl: URL,
   metadata: ListingMetadata,
   searchReason: string | undefined,
-  location?: string,
-  canonical?: ListingMetadataMatch['canonical']
+  extras: MatchExtras
 ): void {
   const existing = entries.get(pathKey);
   const acc: AccumulatedMatch = existing ?? {
     metadata: {},
+    extras: {},
     promotedValues: new Set<boolean>(),
     slots: [],
   };
   acc.metadata = { ...acc.metadata, ...metadata };
-  if (location) acc.location = location;
-  if (canonical) acc.canonical = canonical;
+  acc.extras = { ...acc.extras, ...extras };
   if (metadata.isPromoted !== undefined) {
     acc.promotedValues.add(metadata.isPromoted);
     acc.slots.push({
@@ -216,23 +237,10 @@ function accumulateMatch(
   entries.set(pathKey, acc);
 }
 
-function buildListingMatch(
-  metadata: ListingMetadata,
-  location: string | undefined,
-  canonical: ListingMetadataMatch['canonical']
-): ListingMetadataMatch {
-  return {
-    metadata,
-    ...(location ? { location } : {}),
-    ...(canonical ? { canonical } : {}),
-  };
-}
-
 function recordUnambiguousSlots(
   metadataByUrl: Map<string, ListingMetadataMatch>,
   baseMetadata: ListingMetadata,
-  location: string | undefined,
-  canonical: ListingMetadataMatch['canonical'],
+  extras: MatchExtras,
   slots: readonly SlotPromotion[],
   keyOf: (slot: SlotPromotion) => string | undefined
 ): void {
@@ -248,7 +256,7 @@ function recordUnambiguousSlots(
     if (values.size !== 1) continue;
     const [isPromoted] = values;
     const metadata: ListingMetadata = { ...baseMetadata, isPromoted };
-    metadataByUrl.set(key, buildListingMatch(metadata, location, canonical));
+    metadataByUrl.set(key, { metadata, ...extras });
   }
 }
 
@@ -313,7 +321,12 @@ export function extractListingPageMetadata(
       readBoundedString(ad.location?.pathName, 200) ??
       readBoundedString(ad.location?.cityName, 200) ??
       readBoundedString(ad.location?.regionName, 200);
-    accumulateMatch(accumulated, key, url, metadata, searchReason, location);
+    const imageUrl = readThumbnail(ad.photos);
+    const extras: MatchExtras = {
+      ...(location ? { location } : {}),
+      ...(imageUrl ? { imageUrl } : {}),
+    };
+    accumulateMatch(accumulated, key, url, metadata, searchReason, extras);
 
     // Partner search cards can link directly to the external ad.
     if (!isSearch || typeof ad.externalUrl !== 'string') continue;
@@ -339,8 +352,7 @@ export function extractListingPageMetadata(
         external,
         metadata,
         searchReason,
-        location,
-        canonical
+        canonical ? { ...extras, canonical } : extras
       );
     } catch {
       // The associated OLX URL is still usable.
@@ -351,24 +363,12 @@ export function extractListingPageMetadata(
   for (const [pathKey, acc] of accumulated) {
     const baseMetadata: ListingMetadata =
       acc.promotedValues.size > 1 ? { ...acc.metadata, isPromoted: true } : acc.metadata;
-    metadataByUrl.set(pathKey, buildListingMatch(baseMetadata, acc.location, acc.canonical));
+    metadataByUrl.set(pathKey, { metadata: baseMetadata, ...acc.extras });
 
     if (acc.promotedValues.size > 1) {
-      recordUnambiguousSlots(
-        metadataByUrl,
-        baseMetadata,
-        acc.location,
-        acc.canonical,
-        acc.slots,
-        s => s.exactKey
-      );
-      recordUnambiguousSlots(
-        metadataByUrl,
-        baseMetadata,
-        acc.location,
-        acc.canonical,
-        acc.slots,
-        s => (s.searchReason ? `${pathKey}#${s.searchReason}` : undefined)
+      recordUnambiguousSlots(metadataByUrl, baseMetadata, acc.extras, acc.slots, s => s.exactKey);
+      recordUnambiguousSlots(metadataByUrl, baseMetadata, acc.extras, acc.slots, s =>
+        s.searchReason ? `${pathKey}#${s.searchReason}` : undefined
       );
     }
   }

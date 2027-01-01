@@ -1,4 +1,5 @@
 import { request as playwrightRequest, type APIRequestContext } from 'playwright';
+import { raceWithAbort, throwIfAborted } from '../../core/abort.js';
 import type { OlxDomain } from '../../core/types.js';
 import { DEFAULT_USER_AGENT, getDomainConfig } from './domain-config.js';
 import { parseOlxState } from './olx-state.js';
@@ -67,26 +68,25 @@ export const resolveOlxCategory = (state: unknown, category: string): OlxCategor
   const reference = normalizeCategoryReference(category);
   if (!categoryPathPattern.test(reference)) return undefined;
 
-  const catalog = categoriesFromState(state) ?? {};
-  const categories = Object.values(catalog).flatMap(entry => {
+  // Catalogs hold thousands of entries, so only those that match are validated in full.
+  const suffix = reference.includes('/') ? undefined : `/${reference}`;
+  const matches: OlxCategory[] = [];
+  for (const entry of Object.values(categoriesFromState(state) ?? {})) {
     const item = record(entry);
     const id = readCategoryId(item?.['id']);
     const path = item?.['path'];
     const name = item?.['name'];
-    return id &&
-      typeof path === 'string' &&
-      categoryPathPattern.test(path) &&
-      typeof name === 'string'
-      ? [{ id, path, name }]
-      : [];
-  });
+    if (!id || typeof path !== 'string' || typeof name !== 'string') continue;
 
-  const exact = categories.find(
-    item => item.id === reference || item.path.toLowerCase() === reference
-  );
-  if (exact || reference.includes('/')) return exact;
+    const lowerPath = path.toLowerCase();
+    const isExact = id === reference || lowerPath === reference;
+    if (!isExact && !(suffix && lowerPath.endsWith(suffix))) continue;
+    if (!categoryPathPattern.test(path)) continue;
 
-  const matches = categories.filter(item => item.path.toLowerCase().endsWith(`/${reference}`));
+    if (isExact) return { id, path, name };
+    matches.push({ id, path, name });
+  }
+
   return matches.length === 1 ? matches[0] : undefined;
 };
 
@@ -168,38 +168,6 @@ export const clearOlxCategoryStateCache = (domain?: OlxDomain): void => {
   cachedCategoryStates.clear();
   pendingCategoryStates.clear();
 };
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : new Error('Operation cancelled');
-  }
-}
-
-function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    return Promise.reject(
-      signal.reason instanceof Error ? signal.reason : new Error('Operation cancelled')
-    );
-  }
-
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(signal.reason instanceof Error ? signal.reason : new Error('Operation cancelled'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      error => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      }
-    );
-  });
-}
 
 export const getCachedOlxCategoryState = async (
   domain: OlxDomain,

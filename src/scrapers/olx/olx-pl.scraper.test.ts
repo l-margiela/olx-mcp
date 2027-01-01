@@ -13,6 +13,7 @@ import {
   createMockSearchFilters,
   assertIsSuccess,
   assertIsError,
+  withSimulatedTime,
 } from '../../../tests/utils/test-helpers.js';
 import type { SearchFilters, ListingId } from '../../core/types.js';
 
@@ -176,7 +177,7 @@ describe('OLXPLScraper', () => {
       const listingId = 'TestId123' as ListingId;
 
       // This calls the protected method indirectly through getListingDetails
-      const _result = await scraper.getListingDetails(listingId);
+      await withSimulatedTime(() => scraper.getListingDetails(listingId));
 
       const calls = verifyPlaywrightCalls();
       // Should try Polish search path first
@@ -220,7 +221,7 @@ describe('OLXPLScraper', () => {
       const testScraper = new OLXPLScraper(mockBrowser);
       const filters = createMockSearchFilters({ domain: 'olx.pl', category: undefined });
 
-      const result = await testScraper.scrape(filters);
+      const result = await withSimulatedTime(() => testScraper.scrape(filters));
 
       assertIsError(result);
       expect(result.error.message).toBe('Network error');
@@ -230,7 +231,7 @@ describe('OLXPLScraper', () => {
       setupEmptySearchMocks();
       const listingId = 'NonExistent123' as ListingId;
 
-      const result = await scraper.getListingDetails(listingId);
+      const result = await withSimulatedTime(() => scraper.getListingDetails(listingId));
 
       assertIsError(result);
       expect(result.error.message).toContain('not found');

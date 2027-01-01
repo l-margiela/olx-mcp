@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { zodToJsonSchema } from 'zod-to-json-schema';
 
 import { SearchListingsTool } from './search-listings.tool.js';
 import { OlxScraperFactory } from '../../scrapers/olx/scraper.factory.js';
@@ -36,6 +37,17 @@ describe('SearchListingsTool', () => {
       expect(searchTool.name).toBe('searchListings');
       expect(searchTool.description).toContain('Search for listings on OLX domains');
       expect(searchTool.inputSchema).toBeDefined();
+    });
+
+    it('should publish a self-contained schema that keeps the sorting and distance caveats', () => {
+      const { properties, ...rest } = zodToJsonSchema(searchTool.inputSchema) as {
+        properties: Record<string, { description?: string }>;
+      };
+
+      expect(JSON.stringify({ properties, rest })).not.toContain('"$ref"');
+      expect(properties['sortBy']?.description).toContain('excludePromoted: true');
+      expect(properties['location']?.description).toContain('city when distance is set');
+      expect(properties['distance']?.description).toContain('city-level');
     });
   });
 

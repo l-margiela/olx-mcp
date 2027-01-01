@@ -26,7 +26,6 @@ export const DEFAULT_HTTP_PORT = 3000;
 export const DEFAULT_MAX_CONCURRENCY = 4;
 export const MAX_ALLOWED_CONCURRENCY = 32;
 
-const STRICT_UNSIGNED_INT = /^\d+$/;
 const IPV4_OCTET = '(?:0|[1-9]\\d?|1\\d\\d|2[0-4]\\d|25[0-5])';
 const IPV4_LOOPBACK = new RegExp(`^127\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}$`);
 const IPV6_MAPPED_LOOPBACK = new RegExp(
@@ -96,6 +95,16 @@ function parseBooleanFlag(raw: string | undefined, name: string): boolean {
   throw new Error(`Invalid value "${raw}" for ${name}. Expected "true" or "false".`);
 }
 
+/** Digits only: rejects signs, fractions, exponents and hex, which `Number` would accept. */
+function parseIntegerInRange(raw: string, name: string, min: number, max: number): number {
+  const trimmed = raw.trim();
+  const value = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!(value >= min && value <= max)) {
+    throw new Error(`Invalid ${name} "${trimmed}". Expected an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
 export function validateAllowedHosts(rawEntries: readonly string[]): string[] {
   const entries = rawEntries.map(entry => entry.trim().toLowerCase()).filter(Boolean);
   if (entries.length === 0) {
@@ -109,10 +118,6 @@ export function validateAllowedHosts(rawEntries: readonly string[]): string[] {
     }
   }
   return [...new Set(entries)];
-}
-
-function parseHostList(raw: string): string[] {
-  return validateAllowedHosts(raw.split(','));
 }
 
 export function validateAllowedOrigins(rawEntries: readonly string[]): string[] {
@@ -153,10 +158,6 @@ export function validateAllowedOrigins(rawEntries: readonly string[]): string[] 
   return [...new Set(normalized)];
 }
 
-function parseOriginList(raw: string): string[] {
-  return validateAllowedOrigins(raw.split(','));
-}
-
 /**
  * Parse transport options from command-line flags, falling back to environment variables.
  *
@@ -193,33 +194,21 @@ export function parseCliOptions(
     throw new Error('Invalid host "". Expected a non-empty bind address.');
   }
 
-  const rawPort = (
-    flags.get('port') ??
-    readEnv(env, 'OLX_MCP_PORT') ??
-    String(DEFAULT_HTTP_PORT)
-  ).trim();
-  const port = STRICT_UNSIGNED_INT.test(rawPort) ? Number(rawPort) : Number.NaN;
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error(`Invalid port "${rawPort}". Expected an integer between 0 and 65535.`);
-  }
+  const port = parseIntegerInRange(
+    flags.get('port') ?? readEnv(env, 'OLX_MCP_PORT') ?? String(DEFAULT_HTTP_PORT),
+    'port',
+    0,
+    65535
+  );
 
-  const rawMaxConcurrency = (
+  const maxConcurrency = parseIntegerInRange(
     flags.get('max-concurrency') ??
-    readEnv(env, 'OLX_MCP_MAX_CONCURRENCY') ??
-    String(DEFAULT_MAX_CONCURRENCY)
-  ).trim();
-  const maxConcurrency = STRICT_UNSIGNED_INT.test(rawMaxConcurrency)
-    ? Number(rawMaxConcurrency)
-    : Number.NaN;
-  if (
-    !Number.isInteger(maxConcurrency) ||
-    maxConcurrency < 1 ||
-    maxConcurrency > MAX_ALLOWED_CONCURRENCY
-  ) {
-    throw new Error(
-      `Invalid max-concurrency "${rawMaxConcurrency}". Expected an integer between 1 and ${MAX_ALLOWED_CONCURRENCY}.`
-    );
-  }
+      readEnv(env, 'OLX_MCP_MAX_CONCURRENCY') ??
+      String(DEFAULT_MAX_CONCURRENCY),
+    'max-concurrency',
+    1,
+    MAX_ALLOWED_CONCURRENCY
+  );
 
   const allowAnyHost = parseBooleanFlag(
     flags.get('allow-any-host') ?? readEnv(env, 'OLX_MCP_ALLOW_ANY_HOST'),
@@ -229,7 +218,7 @@ export function parseCliOptions(
   const rawAllowedHosts = flags.get('allowed-hosts') ?? readEnv(env, 'OLX_MCP_ALLOWED_HOSTS');
   let allowedHosts: readonly string[] | undefined;
   if (rawAllowedHosts !== undefined) {
-    allowedHosts = parseHostList(rawAllowedHosts);
+    allowedHosts = validateAllowedHosts(rawAllowedHosts.split(','));
   } else if (allowAnyHost) {
     allowedHosts = undefined;
   } else if (isLoopbackHost(host)) {
@@ -242,7 +231,8 @@ export function parseCliOptions(
   }
 
   const rawAllowedOrigins = flags.get('allowed-origins') ?? readEnv(env, 'OLX_MCP_ALLOWED_ORIGINS');
-  const allowedOrigins = rawAllowedOrigins !== undefined ? parseOriginList(rawAllowedOrigins) : [];
+  const allowedOrigins =
+    rawAllowedOrigins !== undefined ? validateAllowedOrigins(rawAllowedOrigins.split(',')) : [];
 
   const rawAuthToken = flags.get('auth-token') ?? readEnv(env, 'OLX_MCP_AUTH_TOKEN');
   const authToken = rawAuthToken?.trim() || undefined;

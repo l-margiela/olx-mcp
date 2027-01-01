@@ -23,18 +23,6 @@ export class ToolRegistry {
     return Array.from(this.tools.values());
   }
 
-  hasTools(): boolean {
-    return this.tools.size > 0;
-  }
-
-  getToolNames(): string[] {
-    return Array.from(this.tools.keys());
-  }
-
-  unregister(name: string): boolean {
-    return this.tools.delete(name);
-  }
-
   clear(): void {
     this.tools.clear();
   }
