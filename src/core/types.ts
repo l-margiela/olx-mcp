@@ -76,6 +76,8 @@ export interface DomainUrlPatterns {
     query?: string,
     options?: { readonly distance?: number | undefined }
   ) => string;
+  /** Directory holding listing pages; always yields paths matching `detailPathPattern`. */
+  readonly detailPathPrefix: string;
   readonly detailPathPattern: RegExp;
   readonly priceParams: {
     readonly min: string;

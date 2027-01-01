@@ -598,6 +598,17 @@ try {
       );
       if (det.success) assertCleanListing(`${dm.domain} detail`, det.data, true);
 
+      // A fresh factory has an empty URL cache, as after a server restart.
+      const cold = new OlxScraperFactory(browser).createScraper(dm.domain);
+      const coldDet = await cold.getListingDetails(detailCandidate.id);
+      check(
+        `${dm.domain} cold getListingDetails (${detailCandidate.id}) resolves the canonical URL`,
+        coldDet.success &&
+          coldDet.data.title === (det.success ? det.data.title : undefined) &&
+          new URL(coldDet.data.url).pathname === new URL(detailCandidate.url).pathname,
+        coldDet.success ? coldDet.data.url : `ERR: ${coldDet.error.message}`
+      );
+
       if (dm.domain === 'olx.pt') {
         const trimmed = await scraper.getListingDetails(detailCandidate.id, undefined, {
           includeImages: false,
@@ -610,6 +621,14 @@ try {
             !('imageUrl' in trimmed.data) &&
             !('seller' in trimmed.data),
           trimmed.success ? 'own properties omitted' : trimmed.error.message
+        );
+
+        // One domain only: the other sites start answering 403 to this many requests.
+        const unknown = await cold.getListingDetails('zzzzzzzz9');
+        check(
+          'PT cold getListingDetails rejects an unknown ID',
+          !unknown.success && /HTTP 404/.test(unknown.error.message),
+          unknown.success ? `UNEXPECTED ${unknown.data.url}` : unknown.error.message
         );
       }
     }
