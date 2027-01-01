@@ -57,6 +57,14 @@ Then use this config:
 }
 ```
 
+### 🌐 Chromium
+
+The server uses its own headless Chromium. It is downloaded during installation or, if npm did not run the
+install script (npm 12 blocks these by default), on the first search, or at startup with `--transport http`. That
+download is about 90 to 115 MB, so it delays the first search. Set `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` to prevent
+it and install Chromium yourself. On Linux, Chromium may also need system libraries, which
+`npx playwright install-deps chromium` installs.
+
 ### 📦 Development: From Source
 
 ```bash
@@ -112,6 +120,8 @@ client-disconnect cancellation), and `GET /health` reports `200 {"status":"ok"}`
   `Host` headers across every route and rejects requests with an unexpected `Origin` header (`403`). To use
   a browser-based client such as MCP Inspector, allow its exact origin with
   `--allowed-origins http://localhost:6274`.
+- **Chromium sandbox:** Chromium runs in its sandbox where the system allows it. Most containers do not, and neither
+  does running as root on Linux. There the server starts Chromium without the sandbox and prints a warning.
 - **Containers / non-loopback binds:** Binding to `--host 0.0.0.0` fails closed unless you specify
   `--allowed-hosts` (e.g. `--allowed-hosts olx-mcp:3000,localhost:3000,127.0.0.1:3000`) or explicitly opt out with
   `--allow-any-host`. Local loopback `GET`/`HEAD /health` probes (`127.0.0.1:<port>`, `localhost:<port>`)
@@ -255,7 +265,7 @@ Listings include additional structured fields when available on the domain.
 | `sellerMemberSince`, `sellerLastSeen` | Seller account and activity dates |
 | `sellerPaidDelivery`, `shippingBasePrice`, `shippingCurrency` | Seller-funded delivery flag, base shipping price before discounts, and currency (e.g. PLN on `olx.pl`, RON on `olx.ro`) |
 
-Listing `attributes` is an array of item properties. For example, an entry may contain `{"key":"state","value":"used","label":"Stan","valueLabel":"Używane"}`. Use the filter keys from `getCategoryFilters` for searches because they can differ from the property keys on an offer.
+Listing `attributes` is an array of item properties. For example, an entry may contain `{"key":"brand","value":"trek","label":"Marka","valueLabel":"Trek"}`. The item's condition is reported only as `condition`, not repeated here. Use the filter keys from `getCategoryFilters` for searches because they can differ from the property keys on an offer.
 
 Dates use UTC. OLX may expose delivery pricing only in search results. The base price can differ from the buyer's final checkout charge.
 

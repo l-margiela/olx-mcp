@@ -369,7 +369,6 @@ async function handleRequest(
       return;
     }
     res.setHeader('Access-Control-Allow-Origin', rawOrigin);
-    res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
   }
 
@@ -385,7 +384,7 @@ async function handleRequest(
     const payload = healthy ? '{"status":"ok"}' : '{"status":"unhealthy"}';
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (hasUnreadRequestBody(req, false)) {
-      applyUnreadBodyClose(req, res, headers, true);
+      closeAfterResponse(req, res, headers);
     }
     res.writeHead(status, headers);
     res.end(req.method === 'HEAD' ? undefined : payload);
@@ -406,7 +405,7 @@ async function handleRequest(
       headers['Access-Control-Max-Age'] = '600';
     }
     if (hasUnreadRequestBody(req, false)) {
-      applyUnreadBodyClose(req, res, headers, true);
+      closeAfterResponse(req, res, headers);
     }
     res.writeHead(204, headers);
     res.end();
@@ -595,56 +594,58 @@ function hasValidBearerToken(authorization: string | undefined, expectedDigest: 
   return timingSafeEqual(sha256(token), expectedDigest);
 }
 
-function isJsonContentType(header: string | undefined): boolean {
-  if (!header) return false;
-  const parts = header.split(';');
-  const mediaType = parts[0]?.trim().toLowerCase();
-  if (mediaType !== 'application/json') return false;
-  for (let i = 1; i < parts.length; i++) {
-    const param = parts[i]?.trim();
-    if (!param) continue;
+/** Split `type/subtype; name=value; ...`, lowercasing the type and parameter names. */
+function parseMediaType(value: string): { type: string; params: Array<[string, string]> } {
+  const [type = '', ...rawParams] = value.split(';');
+  const params: Array<[string, string]> = [];
+  for (const param of rawParams) {
     const eq = param.indexOf('=');
     if (eq === -1) continue;
-    if (param.slice(0, eq).trim().toLowerCase() === 'charset') {
-      const rawValue = param.slice(eq + 1).trim();
-      const unquoted =
-        rawValue.startsWith('"') && rawValue.endsWith('"')
-          ? rawValue.slice(1, -1).trim()
-          : rawValue;
-      const normalized = unquoted.toLowerCase();
-      if (normalized !== 'utf-8' && normalized !== 'utf8') {
-        return false;
-      }
-    }
+    params.push([param.slice(0, eq).trim().toLowerCase(), param.slice(eq + 1).trim()]);
   }
-  return true;
+  return { type: type.trim().toLowerCase(), params };
 }
 
+/** `application/json`, with UTF-8 as the only accepted charset. */
+function isJsonContentType(header: string | undefined): boolean {
+  if (!header) return false;
+  const { type, params } = parseMediaType(header);
+  return (
+    type === 'application/json' &&
+    params.every(([name, value]) => {
+      if (name !== 'charset') return true;
+      const unquoted =
+        value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1).trim() : value;
+      return ['utf-8', 'utf8'].includes(unquoted.toLowerCase());
+    })
+  );
+}
+
+/** True when `Accept` is absent, or lists a range covering JSON with a non-zero `q`. */
 function acceptsJson(header: string | undefined): boolean {
-  if (!header || !header.trim()) return true;
-  const ranges = header
+  const ranges = (header ?? '')
     .split(',')
     .map(part => part.trim())
     .filter(Boolean);
   if (ranges.length === 0) return true;
 
-  return ranges.some(part => {
-    const [rawType, ...params] = part.split(';');
-    const mediaType = rawType?.trim().toLowerCase();
-    if (mediaType !== 'application/json' && mediaType !== 'application/*' && mediaType !== '*/*') {
-      return false;
-    }
-    for (const param of params) {
-      const trimmed = param.trim();
-      const eq = trimmed.indexOf('=');
-      if (eq === -1) continue;
-      if (trimmed.slice(0, eq).trim().toLowerCase() === 'q') {
-        const q = Number(trimmed.slice(eq + 1).trim());
-        if (!Number.isFinite(q) || q <= 0) return false;
-      }
-    }
-    return true;
+  return ranges.some(range => {
+    const { type, params } = parseMediaType(range);
+    return (
+      ['application/json', 'application/*', '*/*'].includes(type) &&
+      params.every(
+        ([name, value]) => name !== 'q' || (Number(value) > 0 && Number(value) < Infinity)
+      )
+    );
   });
+}
+
+function payloadTooLarge(maxBytes: number): HttpRequestError {
+  return new HttpRequestError(
+    413,
+    -32000,
+    `Payload Too Large: Request body exceeds ${maxBytes} bytes`
+  );
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
@@ -653,11 +654,7 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
     const contentLength = Number(rawContentLength);
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
       req.pause();
-      throw new HttpRequestError(
-        413,
-        -32000,
-        `Payload Too Large: Request body exceeds ${maxBytes} bytes`
-      );
+      throw payloadTooLarge(maxBytes);
     }
   }
 
@@ -686,13 +683,7 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
         req.pause();
-        fail(
-          new HttpRequestError(
-            413,
-            -32000,
-            `Payload Too Large: Request body exceeds ${maxBytes} bytes`
-          )
-        );
+        fail(payloadTooLarge(maxBytes));
         return;
       }
       chunks.push(buf);
@@ -742,13 +733,12 @@ function hasUnreadRequestBody(req: IncomingMessage, includeBodyBearingMethods: b
   );
 }
 
-function applyUnreadBodyClose(
+/** Stop reading the request and drop the connection once the response has been sent. */
+function closeAfterResponse(
   req: IncomingMessage,
   res: ServerResponse,
-  headers: Record<string, string>,
-  forceClose = false
+  headers: Record<string, string>
 ): void {
-  if (!forceClose && !hasUnreadRequestBody(req, true)) return;
   req.pause();
   res.shouldKeepAlive = false;
   headers['Connection'] = 'close';
@@ -771,7 +761,9 @@ function sendJsonRpcError(
 ): void {
   if (res.destroyed || res.writableEnded) return;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  applyUnreadBodyClose(req, res, headers, status === 413);
+  if (status === 413 || hasUnreadRequestBody(req, true)) {
+    closeAfterResponse(req, res, headers);
+  }
   res
     .writeHead(status, headers)
     .end(JSON.stringify({ jsonrpc: '2.0', error: { code, message }, id: null }));

@@ -113,8 +113,8 @@ describe('OLX Poland listing metadata', () => {
       photoCount: 1,
       sellerMemberSince: new Date(memberSince),
       sellerLastSeen: new Date(lastSeen),
+      // No "state" entry: it would repeat `condition`.
       attributes: [
-        { key: 'state', label: 'Stan', value: 'used', valueLabel: 'Używane' },
         {
           key: 'equipment',
           label: 'Wyposażenie',
@@ -130,8 +130,49 @@ describe('OLX Poland listing metadata', () => {
       photoCount: 0,
       condition: 'notdamaged',
     });
+    expect(second).not.toHaveProperty('attributes');
     expect(second).not.toHaveProperty('sellerLastSeen');
     expect(second).not.toHaveProperty('currency');
+  });
+
+  it('takes the image from page state for cards whose own image has not loaded', async () => {
+    const cards = ['a', 'b', 'c', 'd'].map(name => ({
+      title: `Card ${name}`,
+      price: '',
+      location: '',
+      imageUrl: '',
+      relativeUrl: `/d/oferta/${name}-IDimg${name}.html?keep=1&search_reason=search%7Corganic`,
+    }));
+    cards[0]!.imageUrl = 'https://cdn.example.com/own/image;s=216x152;q=50';
+    cards[2]!.relativeUrl = 'https://partner.example.com/c?sig=a%20b~c&flag';
+    mockPage.$$eval.mockResolvedValueOnce(cards);
+    const photos: Record<string, unknown> = {
+      a: ['https://cdn.example.com:443/state/image;s=1020x765'],
+      b: ['https://cdn.example.com:443/state/image;s=1020x765', 'https://cdn.example.com/2'],
+      c: [],
+      d: ['/app/static/media/no_thumbnail.123.svg'],
+    };
+    withState({
+      listing: {
+        listing: {
+          ads: Object.entries(photos).map(([name, value]) => ({
+            url: `https://www.olx.pl/d/oferta/${name}-IDimg${name}.html`,
+            photos: value,
+          })),
+        },
+      },
+    });
+
+    const result = await scraper.scrape(search);
+    assertIsSuccess(result);
+    expect(result.data.listings.map(({ imageUrl }) => imageUrl)).toEqual([
+      'https://cdn.example.com/own/image;s=216x152;q=50',
+      'https://cdn.example.com/state/image;s=216x152;q=50',
+      undefined,
+      undefined,
+    ]);
+    expect(result.data.listings[1]!.url).toBe('https://www.olx.pl/d/oferta/b-IDimgb.html?keep=1');
+    expect(result.data.listings[2]!.url).toBe('https://partner.example.com/c?sig=a%20b~c&flag');
   });
 
   it('keeps known fields when a second result for the same URL is partial', async () => {
@@ -420,8 +461,8 @@ describe('OLX Poland listing metadata', () => {
         priceValue: l.priceValue,
       }))
     ).toEqual([
-      { url: `${baseUrl}?search_reason=search%7Cpromoted`, isPromoted: true, priceValue: 800 },
-      { url: `${baseUrl}?search_reason=search%7Corganic`, isPromoted: false, priceValue: 800 },
+      { url: baseUrl, isPromoted: true, priceValue: 800 },
+      { url: baseUrl, isPromoted: false, priceValue: 800 },
     ]);
 
     mockPage.$$eval.mockResolvedValueOnce([
@@ -444,7 +485,7 @@ describe('OLX Poland listing metadata', () => {
     assertIsSuccess(organicOnly);
     expect(organicOnly.data.listings).toHaveLength(1);
     expect(organicOnly.data.listings[0]).toMatchObject({
-      url: `${baseUrl}?search_reason=search%7Corganic`,
+      url: baseUrl,
       isPromoted: false,
       priceValue: 800,
     });
@@ -548,6 +589,45 @@ describe('OLX Poland listing metadata', () => {
     expect(result.error.message).toBe(`Could not verify the OLX listing for ID ${listingId}`);
   });
 
+  it('ignores state served by another site that then moved on to the OLX listing', async () => {
+    withState({ ad: { ad: { url: detailUrl, isBusiness: true } } });
+    const served = await mockPage.goto('');
+    mockPage.goto.mockResolvedValue({
+      ...served,
+      url: () => 'https://other.invalid/promo',
+    } as unknown as Response);
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsSuccess(result);
+    expect(result.data).not.toHaveProperty('isBusiness');
+  });
+
+  it('reads the fields again when the page moves while they are being read', async () => {
+    withState({});
+    const readTitles: string[] = [];
+    let current = 'https://other.invalid/promo';
+    mockPage.url.mockImplementation(() => current);
+    const evaluate = mockPage.$eval.getMockImplementation()!;
+    mockPage.$eval.mockImplementation(async (...args) => {
+      if (args[0] !== scraper['domainConfig'].selectors.detail.title) return evaluate(...args);
+      const title = current === detailUrl ? 'Real title' : 'Title from the other site';
+      readTitles.push(title);
+      current = detailUrl;
+      return title;
+    });
+    let goIdle = () => {};
+    mockPage.waitForLoadState.mockImplementation(
+      () => new Promise<void>(resolve => (goIdle = resolve))
+    );
+
+    const pending = scraper.getListingDetails(listingId);
+    setTimeout(() => goIdle(), 150);
+    const result = await pending;
+    assertIsSuccess(result);
+    expect(readTitles[0]).toBe('Title from the other site');
+    expect(result.data.title).toBe('Real title');
+  });
+
   it('ignores same-origin externalUrl entries and non-HTTP card hrefs', async () => {
     const victimUrl = 'https://www.olx.pl/d/oferta/victim-CID5-IDvictim1.html';
     const attackerUrl = 'https://www.olx.pl/d/oferta/attacker-CID5-IDattack1.html';
@@ -584,11 +664,50 @@ describe('OLX Poland listing metadata', () => {
     const start = Date.now();
     expect(parseOlxState('<script '.repeat(5000))).toBeUndefined();
     expect(parseOlxState('<script id="olx-init-config">'.repeat(5000))).toBeUndefined();
+    // Took 2 s at this size when the tag regex backtracked over every repeated id.
+    expect(parseOlxState(`<script${' id="olx-init-config"'.repeat(8000)}`)).toBeUndefined();
     const id = (scraper as unknown as { extractListingId(url: string): string }).extractListingId(
       `${'IDa'.repeat(15000)}x`
     );
     expect(id).toMatch(/^u/);
     expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('reads the state literal wherever it ends, and only when it is complete', () => {
+    const value = { text: 'say "hi" \\ </b>\n' };
+    const literal = JSON.stringify(JSON.stringify(value));
+    const parse = (script: string) =>
+      parseOlxState(`<script id="olx-init-config">${script}</script>`);
+    const assign = `window.__PRERENDERED_STATE__ = ${literal}`;
+
+    for (const script of [
+      `\n${assign};\n`,
+      `\r\n${assign};\r\nwindow.x = "1";\r\n`,
+      `${assign}\nwindow.x = "1"`,
+      `var a = "1";${assign};window.x = "1";`,
+      `${assign}; // "quoted"`,
+      `window.__PRERENDERED_STATE__ = "bad" + x;\n${assign};`,
+    ]) {
+      expect(parse(script), script).toEqual(value);
+    }
+    for (const script of [
+      '',
+      `${assign} window.x = "1";`,
+      `\n${assign.slice(0, -1)};\n`,
+      'window.__PRERENDERED_STATE__ = "{\\"a\\":";',
+      'window.__PRERENDERED_STATE__ = "";',
+      'window.__PRERENDERED_STATE__ = {"a":1};',
+    ]) {
+      expect(parse(script), script).toBeUndefined();
+    }
+  });
+
+  it('parses a state too large for the regex backtracking stack', () => {
+    const serialized = JSON.stringify({ pad: 'a'.repeat(16_000_000) });
+    const state = parseOlxState(
+      `<script id="olx-init-config">\nwindow.__PRERENDERED_STATE__= ${JSON.stringify(serialized)};\n</script>`
+    ) as { pad: string };
+    expect(state.pad).toHaveLength(16_000_000);
   });
 
   it('caps scraped attribute count and string lengths', async () => {

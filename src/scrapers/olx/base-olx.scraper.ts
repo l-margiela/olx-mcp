@@ -47,14 +47,35 @@ interface ListingDetailTarget {
   readonly expectedId?: string;
 }
 
+/** Outcome of one way of looking up an id. */
+interface ListingLookup {
+  readonly url?: string;
+  /** Set when the page is already on the listing, so it need not be loaded again. */
+  readonly response?: Response;
+  /** False when OLX could not be reached, so the same lookup may still succeed later. */
+  readonly conclusive: boolean;
+}
+
+interface DetailFields {
+  readonly title: string;
+  readonly price: string;
+  readonly description: string;
+  readonly location: string;
+  readonly images?: string[];
+  readonly seller?: Listing['seller'];
+}
+
 export interface ListingMetadataMatch {
   readonly metadata: ListingMetadata;
   readonly location?: string | undefined;
+  /** Thumbnail from the page state, for cards whose own image loads only on scroll. */
+  readonly imageUrl?: string | undefined;
   readonly canonical?: ListingDetailTarget;
 }
 
 export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, SearchResult> {
   private static readonly URL_CACHE_LIMIT = 2000;
+  private static readonly DETAIL_POLL_MS = 100;
   /** Ids as they appear in listing URLs, unlike the wider set the tool schema accepts. */
   private static readonly EMBEDDED_ID = /^[A-Za-z0-9]+$/;
   private static readonly LOCATION_PATH = /^[\p{L}\p{N}][\p{L}\p{N} ._'’ʼ-]*$/u;
@@ -100,7 +121,8 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     this.validateSearchFilters(filters);
     const searchUrl = await this.prepareSearchUrl(filters, signal);
     return await this.withPage(async page => {
-      const response = await page.goto(searchUrl, { waitUntil: 'networkidle' });
+      // Cards, result count and pagination are all in the server-rendered HTML.
+      const response = await page.goto(searchUrl, { waitUntil: 'domcontentloaded' });
       const safeLocation = filters.location?.normalize('NFC').trim().slice(0, 200);
       if (response?.status?.() === 404) {
         throw new NonRetryableError(
@@ -109,6 +131,8 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
             : `${this.domainConfig.domain} returned HTTP 404 for search page.`
         );
       }
+      // An error page has no cards, so it would otherwise read as zero results.
+      this.assertNoHttpError(response, 'search results');
       await this.waitForSearchResults(page);
 
       if (signal?.aborted) {
@@ -306,9 +330,12 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     // Racing this against an empty-state selector left the losing wait pending
     // and rejecting unobserved. Cards never appearing is not an error here —
     // extractListings is what distinguishes an empty page from a broken one.
-    await page
+    const cards = page
       .waitForSelector(this.domainConfig.selectors.search.listingCard, { timeout: 10000 })
       .catch(() => {});
+    // No card is coming once the network is idle, so an empty page need not sit
+    // out the full timeout.
+    await Promise.race([cards, waitForNetworkIdle(page).catch(() => {})]);
   }
 
   private async extractListings(
@@ -468,7 +495,12 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
       const id = this.extractListingId(card.relativeUrl);
       parsedCard = true;
       const match = lookupListingMetadata(metadataByUrl, url);
-      const imageUrl = normalizeListingImageUrl(card.imageUrl);
+      // Tracking only, and already reported as isPromoted. The lookup above needs it to
+      // tell the promoted and organic cards of one listing apart. Deleting rewrites the
+      // whole query, so links without it are left exactly as they are.
+      if (url.searchParams.has('search_reason')) url.searchParams.delete('search_reason');
+      const imageUrl =
+        normalizeListingImageUrl(card.imageUrl) ?? normalizeListingImageUrl(match?.imageUrl);
       const listing: Listing = {
         id,
         title: card.title,
@@ -618,26 +650,33 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     return await this.withPage(async page => {
       // First check if we have the URL cached from a previous search or lookup
       let target = this.getCachedUrl(listingId);
+      let response: Response | null = null;
       if (!target) {
-        const url = await this.findListingUrl(listingId, page);
-        if (!url) {
-          throw new Error(
-            `Listing with ID ${listingId} not found. Try searching first to cache the URL.`
-          );
-        }
-        target = { url };
+        const found = await this.findListing(listingId, page);
+        target = { url: found.url };
+        response = found.response ?? null;
         this.rememberUrl(listingId, target);
       }
 
-      // Navigate to the listing page
-      const response = await page.goto(target.url, { waitUntil: 'networkidle' });
+      // Navigate to the listing page, unless the lookup already ended on it
+      response ??= await page.goto(target.url, { waitUntil: 'domcontentloaded' });
 
       if (signal?.aborted) {
         throw new Error('Operation cancelled');
       }
       this.assertListingResponse(listingId, response);
 
-      const detailUrl = new URL(page.url());
+      // Absent flags mean "include", matching the MCP tool schema defaults;
+      // normalization happens once here so the branches below stay uniform.
+      const includeImages = options.includeImages ?? true;
+      const includeSellerInfo = options.includeSellerInfo ?? true;
+      const [fields, { metadataByUrl }] = await Promise.all([
+        this.readSettledDetailFields(page, includeImages, includeSellerInfo),
+        this.readListingPageMetadata(response, 'detail', options),
+      ]);
+      const { title, price, description, location, images = [], seller } = fields;
+
+      const detailUrl = new URL(fields.url);
       const resolvedId = BaseOlxScraper.parseListingId(detailUrl.pathname);
       const { expectedId } = target;
       if (
@@ -649,38 +688,17 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
         throw new NonRetryableError(`Could not verify the OLX listing for ID ${listingId}`);
       }
 
-      const detail = this.domainConfig.selectors.detail;
-      // Absent flags mean "include", matching the MCP tool schema defaults;
-      // normalization happens once here so the branches below stay uniform.
-      const includeImages = options.includeImages ?? true;
-      const includeSellerInfo = options.includeSellerInfo ?? true;
-      const [title, price, description, location, images, seller, { metadataByUrl }] =
-        await Promise.all([
-          readText(page, detail.title),
-          // Read through the extractor rather than readOptionalText: the price
-          // container also holds a sibling negotiable badge ("Negociável", "do
-          // negocjacji") that textContent would glue onto the amount.
-          page.$eval(detail.price, extractDetailPriceText).catch(() => ''),
-          // Read through the extractor rather than readOptionalText: the
-          // description container opens with a localised heading that the
-          // container's own textContent would prepend to every description.
-          page.$eval(detail.description, extractDescriptionText).catch(() => ''),
-          // Same label-leak problem as the description: the map section opens
-          // with a localised "Localização" heading that textContent would
-          // prepend to the address.
-          page.$eval(detail.location, extractLocationText).catch(() => ''),
-          includeImages
-            ? page.$$eval(detail.images, extractGalleryImages).catch(() => [] as string[])
-            : Promise.resolve([] as string[]),
-          includeSellerInfo ? this.extractSellerInfo(page) : Promise.resolve(undefined),
-          this.readListingPageMetadata(response, 'detail', options),
-        ]);
       // Cards without an embedded ID use a cached link to reach the actual ad.
       const followsCachedLink =
         BaseOlxScraper.parseListingId(target.url) === undefined &&
         detailUrl.origin === this.domainConfig.baseUrl;
+      // The response is the first document loaded, which a script may have moved on from,
+      // so its state counts only if OLX itself served it.
+      const servedByOlx = this.allowsListingNavigation(
+        new URL(response?.url?.() ?? detailUrl.href)
+      );
       const metadataMatch =
-        resolvedId === (expectedId ?? listingId) || followsCachedLink
+        servedByOlx && (resolvedId === (expectedId ?? listingId) || followsCachedLink)
           ? metadataByUrl.get(`${detailUrl.origin}${detailUrl.pathname}`)
           : undefined;
 
@@ -703,12 +721,89 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
     }, signal);
   }
 
-  /** Finds the URL of an id that was never seen by a search, or '' if there is none. */
-  protected async findListingUrl(listingId: ListingId, page: Page): Promise<string> {
-    return (
-      (await this.resolveDetailUrl(listingId, page)) ||
-      (await this.searchForListingUrl(listingId, page))
-    );
+  /**
+   * The server-rendered page holds every field except the address, which scripts
+   * add about a second later, so this reads until each requested field has a value.
+   * A listing that lacks one settles when the network goes idle, after which
+   * nothing more arrives.
+   *
+   * The caller vouches for the fields by checking `url`, so they are returned only
+   * with the URL of the page they were read from.
+   */
+  private async readSettledDetailFields(
+    page: Page,
+    includeImages: boolean,
+    includeSellerInfo: boolean
+  ): Promise<DetailFields & { readonly url: string }> {
+    let idle = false;
+    const whenIdle = waitForNetworkIdle(page).then(() => {
+      idle = true;
+    });
+    // Observed by the race below; this covers a page closed after the fields were read.
+    whenIdle.catch(() => {});
+
+    for (;;) {
+      // Sampled before the read, so the values returned for an idle page are
+      // ones read after it became idle.
+      const settled = idle;
+      const url = page.url();
+      const fields = await this.readDetailFields(page, includeImages, includeSellerInfo);
+      const moved = page.url() !== url;
+      if (settled && moved) throw new Error('The listing page changed while it was being read');
+      const complete = this.allowsListingNavigation(new URL(url)) && hasEveryDetailField(fields);
+      if (!moved && (settled || complete)) return { ...fields, url };
+      await Promise.race([whenIdle, sleep(BaseOlxScraper.DETAIL_POLL_MS)]);
+    }
+  }
+
+  private async readDetailFields(
+    page: Page,
+    includeImages: boolean,
+    includeSellerInfo: boolean
+  ): Promise<DetailFields> {
+    const detail = this.domainConfig.selectors.detail;
+    const [title, price, description, location, images, seller] = await Promise.all([
+      readText(page, detail.title),
+      // Read through the extractor rather than readOptionalText: the price
+      // container also holds a sibling negotiable badge ("Negociável", "do
+      // negocjacji") that textContent would glue onto the amount.
+      page.$eval(detail.price, extractDetailPriceText).catch(() => ''),
+      // Read through the extractor rather than readOptionalText: the
+      // description container opens with a localised heading that the
+      // container's own textContent would prepend to every description.
+      page.$eval(detail.description, extractDescriptionText).catch(() => ''),
+      // Same label-leak problem as the description: the map section opens
+      // with a localised "Localização" heading that textContent would
+      // prepend to the address.
+      page.$eval(detail.location, extractLocationText).catch(() => ''),
+      includeImages
+        ? page.$$eval(detail.images, extractGalleryImages).catch(() => [] as string[])
+        : undefined,
+      includeSellerInfo ? this.extractSellerInfo(page) : undefined,
+    ]);
+    return {
+      title,
+      price,
+      description,
+      location,
+      ...(images ? { images } : {}),
+      ...(includeSellerInfo ? { seller } : {}),
+    };
+  }
+
+  /** Finds an id that was never seen by a search. */
+  private async findListing(
+    listingId: ListingId,
+    page: Page
+  ): Promise<ListingLookup & { readonly url: string }> {
+    const direct = await this.resolveDetailPage(listingId, page);
+    const found = direct.url ? direct : await this.searchForListing(listingId, page);
+    if (found.url) return { ...found, url: found.url };
+
+    const message = `Listing with ID ${listingId} not found. Try searching first to cache the URL.`;
+    throw direct.conclusive && found.conclusive
+      ? new NonRetryableError(message)
+      : new Error(message);
   }
 
   /**
@@ -717,26 +812,23 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
    * for every id, existing or not. With it, an HTTP error is authoritative, so it
    * is reported as is rather than followed by a search.
    */
-  private async resolveDetailUrl(listingId: ListingId, page: Page): Promise<string> {
-    if (!BaseOlxScraper.EMBEDDED_ID.test(listingId)) return '';
+  private async resolveDetailPage(listingId: ListingId, page: Page): Promise<ListingLookup> {
+    if (!BaseOlxScraper.EMBEDDED_ID.test(listingId)) return { conclusive: true };
     const { baseUrl, urlPatterns } = this.domainConfig;
 
-    // Redirects are settled once the navigation commits, and the caller loads the
-    // page properly afterwards, so there is no need to wait for content.
     const response = await page
       .goto(`${baseUrl}${urlPatterns.detailPathPrefix}x-ID${listingId}.html`, {
-        waitUntil: 'commit',
-        timeout: 15000,
+        waitUntil: 'domcontentloaded',
       })
       .catch(() => null);
-    if (!response) return '';
+    if (!response) return { conclusive: false };
     this.assertListingResponse(listingId, response);
 
     const url = new URL(page.url());
     return this.allowsListingNavigation(url) &&
       BaseOlxScraper.parseListingId(url.pathname) === listingId
-      ? url.href
-      : '';
+      ? { url: url.href, response, conclusive: true }
+      : { conclusive: true };
   }
 
   /** Throws on an HTTP error, whose page would otherwise parse as an empty listing. */
@@ -752,74 +844,95 @@ export abstract class BaseOlxScraper extends PlaywrightScraper<SearchFilters, Se
           `It may have expired or been removed.`
       );
     }
+    this.assertNoHttpError(response, `listing ${listingId}`);
+  }
+
+  private assertNoHttpError(response: Response | null, subject: string): void {
+    const status = response?.status?.();
+    if (status === undefined || status < 400) return;
+
+    const { domain } = this.domainConfig;
     // Retrying while blocked only prolongs the block.
     if (status === 403 || status === 429) {
       throw new NonRetryableError(
-        `${domain} refused the request for listing ${listingId} (HTTP ${status}), ` +
+        `${domain} refused the request for ${subject} (HTTP ${status}), ` +
           `likely because of rate limiting. Try again later.`
       );
     }
-    throw new Error(`${domain} returned HTTP ${status} for listing ${listingId}`);
+    throw new Error(`${domain} returned HTTP ${status} for ${subject}`);
   }
 
   /**
    * Looks the id up through the domain's own listing search. The id is encoded
    * rather than slugified, since it is case-sensitive.
    */
-  private async searchForListingUrl(listingId: ListingId, page: Page): Promise<string> {
+  private async searchForListing(listingId: ListingId, page: Page): Promise<ListingLookup> {
     const listingPath = this.domainConfig.urlPatterns.searchPath();
     // The id reaches us from the client, so it is encoded for the path and
     // matched as a literal in the selector rather than spliced into either.
     const safeId = encodeURIComponent(listingId);
 
-    try {
-      await page.goto(`${this.domainConfig.baseUrl}${listingPath}q-${safeId}/`, {
-        waitUntil: 'networkidle',
+    const response = await page
+      .goto(`${this.domainConfig.baseUrl}${listingPath}q-${safeId}/`, {
+        waitUntil: 'domcontentloaded',
         timeout: 15000,
-      });
+      })
+      .catch(() => null);
+    // OLX answers 404 for a search path it cannot serve, which means no match.
+    if (response?.status?.() !== 404) this.assertNoHttpError(response, `listing ${listingId}`);
 
-      const href = await page
-        .$$eval(
-          `${this.domainConfig.selectors.search.listingCard} a[href]`,
-          (anchors, needle) =>
-            anchors
-              .map(a => a.getAttribute('href') || '')
-              .find(h => h.includes(`${needle}.html`)) || '',
-          `ID${listingId}`
-        )
-        .catch(() => '');
+    const href = await page
+      .$$eval(
+        `${this.domainConfig.selectors.search.listingCard} a[href]`,
+        (anchors, needle) =>
+          anchors.map(a => a.getAttribute('href') || '').find(h => h.includes(`${needle}.html`)) ||
+          '',
+        `ID${listingId}`
+      )
+      .catch(() => '');
 
-      if (href) {
-        const url = new URL(href, this.domainConfig.baseUrl);
-        if (
-          this.allowsListingNavigation(url) &&
-          BaseOlxScraper.parseListingId(url.pathname) === listingId
-        ) {
-          return url.href;
-        }
-      }
+    const conclusive = response !== null;
+    if (!href) return { conclusive };
+    try {
+      const url = new URL(href, this.domainConfig.baseUrl);
+      return this.allowsListingNavigation(url) &&
+        BaseOlxScraper.parseListingId(url.pathname) === listingId
+        ? { url: url.href, conclusive }
+        : { conclusive };
     } catch {
-      // Fall through: an unreachable search page just means no URL was found.
+      return { conclusive };
     }
-
-    return '';
   }
 
   private async extractSellerInfo(page: Page) {
-    const seller = this.domainConfig.selectors.detail.seller;
-    const [name, verified] = await Promise.all([
-      readOptionalText(page, seller.name),
-      page.$(seller.verified).then(element => element !== null),
-    ]);
-
-    // Reads like the classic precedence trap but is not one: `||` binds tighter,
-    // so this is (name || verified) ? ... — a seller is reported if either is known.
-    return name || verified ? { name, verified } : undefined;
+    const name = await readOptionalText(page, this.domainConfig.selectors.detail.seller.name);
+    return name ? { name } : undefined;
   }
 }
 
 const isAsciiAlphaNum = (code: number): boolean =>
   (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Settles once the page has had no network traffic for half a second, or when
+ * waiting for that times out, as callers then work with whatever the page holds.
+ * Rejects if the page closes or crashes: every field of a dead page reads as
+ * empty, which must not pass for a listing that has none.
+ */
+const waitForNetworkIdle = async (page: Page): Promise<void> => {
+  try {
+    await page.waitForLoadState('networkidle');
+  } catch (error) {
+    if (!(error instanceof Error && error.name === 'TimeoutError')) throw error;
+  }
+};
+
+const hasEveryDetailField = (fields: DetailFields): boolean =>
+  Boolean(fields.title && fields.price && fields.description && fields.location) &&
+  (!('images' in fields) || Boolean(fields.images?.length)) &&
+  (!('seller' in fields) || Boolean(fields.seller?.name));
 
 /** Text of the first match excluding injected Emotion <style>/<script> tags, or '' when absent. */
 const readText = (page: Page, selector: string): Promise<string> =>

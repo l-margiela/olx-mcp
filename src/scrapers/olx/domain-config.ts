@@ -32,7 +32,6 @@ const COMMON_SELECTORS: DomainSelectors = {
     seller: {
       name: '[data-testid="user-profile-user-name"]',
       phone: '[data-testid="phones-container"]',
-      verified: '[data-testid="trader-title"]',
       memberSince: '[data-testid="member-since"]',
     },
     category: '.breadcrumb-item:last-child',

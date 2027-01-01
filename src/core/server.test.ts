@@ -1,13 +1,19 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-// Mock modules before importing
+// Mock modules before importing.
+// Implementations are passed to vi.fn() itself: the config enables mockReset, which
+// restores those before each test but discards anything set with mockImplementation
+// or mockResolvedValue.
 const mockServer = {
   setRequestHandler: vi.fn(),
-  connect: vi.fn().mockResolvedValue(undefined),
+  connect: vi.fn(async () => undefined),
 };
 
 vi.mock('@modelcontextprotocol/sdk/server/index.js', () => ({
-  Server: vi.fn().mockImplementation(() => mockServer),
+  // A function expression, not an arrow, so that `new Server()` can call it.
+  Server: vi.fn(function () {
+    return mockServer;
+  }),
 }));
 
 vi.mock('@modelcontextprotocol/sdk/types.js', () => ({
@@ -16,19 +22,19 @@ vi.mock('@modelcontextprotocol/sdk/types.js', () => ({
 }));
 
 vi.mock('zod-to-json-schema', () => ({
-  zodToJsonSchema: vi.fn().mockReturnValue({ type: 'object' }),
+  zodToJsonSchema: vi.fn(() => ({ type: 'object' })),
 }));
 
 vi.mock('playwright', () => ({
   chromium: {
-    launch: vi.fn().mockResolvedValue({
-      newPage: vi.fn().mockResolvedValue({
+    launch: vi.fn(async () => ({
+      newPage: vi.fn(async () => ({
         goto: vi.fn(),
         setDefaultTimeout: vi.fn(),
         close: vi.fn(),
-      }),
-      close: vi.fn(),
-    }),
+      })),
+      close: vi.fn(async () => undefined),
+    })),
   },
 }));
 
@@ -63,13 +69,11 @@ describe('OLXMCPServer', () => {
 
       expect(chromium.launch).toHaveBeenCalledWith({
         headless: true,
+        chromiumSandbox: true,
         args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
           '--disable-dev-shm-usage',
           '--disable-accelerated-2d-canvas',
           '--no-first-run',
-          '--no-zygote',
           '--disable-gpu',
         ],
       });
@@ -119,7 +123,7 @@ describe('OLXMCPServer', () => {
       await server.cleanup();
 
       // Get the mock browser that was created
-      const mockBrowser = vi.mocked(chromium.launch).mock.results[0]?.value;
+      const mockBrowser = await vi.mocked(chromium.launch).mock.results[0]?.value;
       expect(mockBrowser?.close).toHaveBeenCalled();
     });
 
@@ -133,13 +137,12 @@ describe('OLXMCPServer', () => {
       await server.initialize();
 
       // Mock browser close to throw error
-      const mockBrowser = vi.mocked(chromium.launch).mock.results[0]?.value;
-      if (mockBrowser?.close) {
-        mockBrowser.close.mockRejectedValueOnce(new Error('Close failed'));
-      }
+      const mockBrowser = await vi.mocked(chromium.launch).mock.results[0]?.value;
+      vi.mocked(mockBrowser!.close).mockRejectedValueOnce(new Error('Close failed'));
 
       // Should not propagate error
       await expect(server.cleanup()).resolves.toBeUndefined();
+      expect(mockBrowser?.close).toHaveBeenCalled();
     });
   });
 
@@ -192,13 +195,11 @@ describe('OLXMCPServer', () => {
 
       expect(chromium.launch).toHaveBeenCalledWith({
         headless: true,
+        chromiumSandbox: true,
         args: expect.arrayContaining([
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
           '--disable-dev-shm-usage',
           '--disable-accelerated-2d-canvas',
           '--no-first-run',
-          '--no-zygote',
           '--disable-gpu',
         ]),
       });

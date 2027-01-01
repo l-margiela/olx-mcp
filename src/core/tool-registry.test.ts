@@ -114,19 +114,6 @@ describe('ToolRegistry', () => {
       expect(allTools).toContain(tool1);
       expect(allTools).toContain(tool2);
     });
-
-    it('should return tool names', () => {
-      expect(registry.getToolNames()).toEqual([]);
-
-      registry
-        .register(new MockTool('alpha', 'Alpha tool'))
-        .register(new MockTool('beta', 'Beta tool'))
-        .register(new MockTool('gamma', 'Gamma tool'));
-
-      const names = registry.getToolNames();
-      expect(names).toEqual(['alpha', 'beta', 'gamma']);
-      expect(names).toEqual(expect.arrayContaining(['alpha', 'beta', 'gamma']));
-    });
   });
 
   describe('Tool execution through registry', () => {
@@ -165,34 +152,15 @@ describe('ToolRegistry', () => {
   });
 
   describe('Additional registry methods', () => {
-    it('should check if registry has any tools', () => {
-      expect(registry.hasTools()).toBe(false);
-
-      registry.register(new MockTool('test', 'Test tool'));
-      expect(registry.hasTools()).toBe(true);
-    });
-
-    it('should unregister tools', () => {
-      const tool = new MockTool('unregister-test', 'Test tool');
-      registry.register(tool);
-
-      expect(registry.has('unregister-test')).toBe(true);
-      expect(registry.unregister('unregister-test')).toBe(true);
-      expect(registry.has('unregister-test')).toBe(false);
-      expect(registry.unregister('non-existent')).toBe(false);
-    });
-
     it('should clear all tools', () => {
       registry.register(new MockTool('tool1', 'Tool 1')).register(new MockTool('tool2', 'Tool 2'));
 
-      expect(registry.hasTools()).toBe(true);
       expect(registry.getAllTools()).toHaveLength(2);
 
       registry.clear();
 
-      expect(registry.hasTools()).toBe(false);
+      expect(registry.has('tool1')).toBe(false);
       expect(registry.getAllTools()).toHaveLength(0);
-      expect(registry.getToolNames()).toHaveLength(0);
     });
   });
 

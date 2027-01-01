@@ -1,19 +1,23 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
+  type CallToolRequest,
   ErrorCode,
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import { chromium, Browser } from 'playwright';
+import { chromium, type Browser, type LaunchOptions } from 'playwright';
 
+import { raceWithAbort, throwIfAborted } from './abort.js';
+import { installChromium, isMissingChromium } from './chromium-install.js';
 import { ToolRegistry } from './tool-registry.js';
 import { SearchListingsTool } from '../tools/search/search-listings.tool.js';
 import { GetListingDetailsTool } from '../tools/listing/get-listing-details.tool.js';
 import { GetCategoryFiltersTool } from '../tools/category/get-category-filters.tool.js';
 import { OlxScraperFactory } from '../scrapers/olx/scraper.factory.js';
 import { DEFAULT_MAX_CONCURRENCY } from '../cli/options.js';
+import { createError, type OlxDomain, type Result } from './types.js';
 
 export interface ServerConfig {
   readonly name: string;
@@ -39,6 +43,21 @@ interface CachedToolListing {
 }
 
 const AUTO_RELAUNCH_COOLDOWN_MS = 5_000;
+/** How long a failed Chromium download is reported again instead of being repeated. */
+const DOWNLOAD_RETRY_DELAY_MS = 30_000;
+
+const CHROMIUM_ARGS = [
+  '--disable-dev-shm-usage',
+  '--disable-accelerated-2d-canvas',
+  '--no-first-run',
+  '--disable-gpu',
+];
+// Chromium refuses --no-zygote unless its sandbox is off too.
+const UNSANDBOXED_ARGS = ['--no-sandbox', '--disable-setuid-sandbox', '--no-zygote'];
+const FIRST_PAGE_TIMEOUT_MS = 15_000;
+/** How Playwright and Chromium report a sandbox that this system does not allow. */
+const SANDBOX_FAILURE =
+  /Chromium sandboxing failed|No usable sandbox|crbug\.com\/(?:357670|638180)/;
 
 class ConcurrencyGate {
   private active = 0;
@@ -114,10 +133,15 @@ export class OLXMCPServer {
   private cachedTools?: CachedToolListing[] | undefined;
   private retryRelaunchTimer?: ReturnType<typeof setTimeout> | undefined;
   private lastAutoRelaunchAt = 0;
+  private sandboxUnavailable = false;
+  private installAbort?: AbortController | undefined;
+  private failedDownload?: { readonly error: unknown; readonly retryAt: number } | undefined;
   private closing = false;
+  private readonly activeCalls = new Set<Promise<unknown>>();
 
   constructor(private readonly config: ServerConfig) {
     this.concurrencyGate = new ConcurrencyGate(config.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY);
+    this.registerTools();
     this.server = this.createProtocolServer();
   }
 
@@ -200,17 +224,10 @@ export class OLXMCPServer {
       throw new Error('Server is shutting down');
     }
 
-    const browser = await chromium.launch({
-      headless: this.config.headless ?? true,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-accelerated-2d-canvas',
-        '--no-first-run',
-        '--no-zygote',
-        '--disable-gpu',
-      ],
+    const browser = await this.launchChromium().catch(async (error: unknown) => {
+      if (!isMissingChromium(error)) throw error;
+      await this.downloadChromium();
+      return this.launchChromium();
     });
 
     if (!browser) {
@@ -222,16 +239,7 @@ export class OLXMCPServer {
       throw new Error('Server is shutting down');
     }
 
-    const scraperFactory = new OlxScraperFactory(browser);
-
-    this.registry.clear();
-    this.registry
-      .register(new SearchListingsTool(scraperFactory))
-      .register(new GetListingDetailsTool(scraperFactory))
-      .register(new GetCategoryFiltersTool());
-
-    this.cachedTools = this.buildToolListings();
-    this.scraperFactory = scraperFactory;
+    this.scraperFactory = new OlxScraperFactory(browser);
     this.browser = browser;
     if (this.retryRelaunchTimer) {
       clearTimeout(this.retryRelaunchTimer);
@@ -246,6 +254,77 @@ export class OLXMCPServer {
         this.scheduleBackgroundRecovery();
       });
     }
+  }
+
+  private async downloadChromium(): Promise<void> {
+    if (this.closing) throw new Error('Server is shutting down');
+    if (this.failedDownload && Date.now() < this.failedDownload.retryAt) {
+      throw this.failedDownload.error;
+    }
+    this.installAbort = new AbortController();
+    try {
+      await installChromium({
+        headless: this.config.headless ?? true,
+        signal: this.installAbort.signal,
+      });
+      this.failedDownload = undefined;
+    } catch (error) {
+      this.failedDownload = { error, retryAt: Date.now() + DOWNLOAD_RETRY_DELAY_MS };
+      throw error;
+    } finally {
+      this.installAbort = undefined;
+    }
+    if (this.closing) throw new Error('Server is shutting down');
+  }
+
+  /**
+   * Chromium's sandbox contains a hostile page, but some systems do not allow it, such as
+   * most containers and apps that are sandboxed themselves. There it runs without one.
+   */
+  private async launchChromium(): Promise<Browser> {
+    const headless = this.config.headless ?? true;
+    const unsandboxed = { headless, args: [...CHROMIUM_ARGS, ...UNSANDBOXED_ARGS] };
+    if (this.sandboxUnavailable) return chromium.launch(unsandboxed);
+
+    let reason: unknown;
+    // A crash on the first page is how macOS shows it, but also has passing causes: try twice.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return await launchUsable({ headless, chromiumSandbox: true, args: CHROMIUM_ARGS });
+      } catch (error) {
+        if (this.closing) throw new Error('Server is shutting down');
+        reason = error;
+        if (SANDBOX_FAILURE.test(String(error))) break;
+        if (!(error instanceof FirstPageError)) throw error;
+      }
+    }
+
+    // Only a browser that works without the sandbox shows that the sandbox was the problem.
+    const browser = await launchUsable(unsandboxed);
+    this.sandboxUnavailable = true;
+    console.error(
+      'WARNING: Chromium cannot use its sandbox on this system, so it runs without one.',
+      `(${SANDBOX_FAILURE.exec(String(reason))?.[0] ?? String(reason).split('\n')[0]})`
+    );
+    return browser;
+  }
+
+  /**
+   * Register tools once, before any browser exists, so tools/list can answer during launch.
+   * Scraping tools reach whichever scraper factory belongs to the current browser.
+   */
+  private registerTools(): void {
+    const scraperFactory = {
+      getScraper: (domain: OlxDomain) => {
+        if (!this.scraperFactory) throw new Error('Browser is not available');
+        return this.scraperFactory.getScraper(domain);
+      },
+    } as OlxScraperFactory;
+
+    this.registry
+      .register(new SearchListingsTool(scraperFactory))
+      .register(new GetListingDetailsTool(scraperFactory))
+      .register(new GetCategoryFiltersTool());
   }
 
   private scheduleBackgroundRecovery(): void {
@@ -298,28 +377,54 @@ export class OLXMCPServer {
     await this.startLaunch();
   }
 
+  /**
+   * Waits for a working browser. Resolves with a tool error when there is none to be had, and
+   * rejects when the call is cancelled or the server closes.
+   */
+  private async findBrowserProblem(signal?: AbortSignal): Promise<Result<never> | undefined> {
+    throwIfAborted(signal);
+    try {
+      // A cancelled call stops waiting, but other calls may need the same launch, and a
+      // download under way is not wasted.
+      await raceWithAbort(this.ensureBrowserHealthy(), signal);
+      return undefined;
+    } catch (error) {
+      if (this.closing || signal?.aborted) throw error;
+      return createError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
   private setupHandlers(server: Server, requestSignal?: AbortSignal): void {
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: this.cachedTools ?? this.buildToolListings(),
+      tools: (this.cachedTools ??= this.buildToolListings()),
     }));
 
-    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    type CallExtra = { signal?: AbortSignal };
+    const callTool = async (request: CallToolRequest, extra?: CallExtra) => {
       const { name, arguments: args } = request.params;
 
-      if (this.isBrowserConnected() && !this.launchPromise && !this.registry.has(name)) {
+      const tool = this.registry.get(name);
+      if (!tool) {
         throw new McpError(ErrorCode.InvalidParams, `Tool not found: ${name}`);
       }
 
       const combined = combineAbortSignals(extra?.signal, requestSignal);
       try {
-        const result = await this.concurrencyGate.run(async () => {
-          await this.ensureBrowserHealthy();
-          const tool = this.registry.get(name);
-          if (!tool) {
-            throw new McpError(ErrorCode.InvalidParams, `Tool not found: ${name}`);
-          }
-          return await tool.execute(args || {}, combined.signal);
-        }, combined.signal);
+        // getCategoryFilters uses plain HTTP requests, so it does not wait for Chromium.
+        const findBrowserProblem = async () =>
+          tool instanceof GetCategoryFiltersTool
+            ? undefined
+            : this.findBrowserProblem(combined.signal);
+
+        // Checked before taking a slot, as the first launch may include a download and would
+        // hold up calls that need no browser. Checked again in case it died in the queue.
+        const result =
+          (await findBrowserProblem()) ??
+          (await this.concurrencyGate.run(
+            async () =>
+              (await findBrowserProblem()) ?? (await tool.execute(args || {}, combined.signal)),
+            combined.signal
+          ));
 
         if (!result.success) {
           return {
@@ -337,14 +442,27 @@ export class OLXMCPServer {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify(result.data, null, 2),
+              text: serializeResult(result.data),
             },
           ],
         };
       } finally {
         combined.cleanup();
       }
+    };
+
+    server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
+      const call = callTool(request, extra);
+      this.activeCalls.add(call);
+      const done = () => void this.activeCalls.delete(call);
+      call.then(done, done);
+      return call;
     });
+  }
+
+  /** Resolves when the tool calls running now have finished. */
+  async idle(): Promise<void> {
+    await Promise.allSettled(this.activeCalls);
   }
 
   getServer(): Server {
@@ -353,16 +471,17 @@ export class OLXMCPServer {
 
   async cleanup(): Promise<void> {
     this.closing = true;
-    this.cachedTools = undefined;
     this.lastAutoRelaunchAt = 0;
     if (this.retryRelaunchTimer) {
       clearTimeout(this.retryRelaunchTimer);
       this.retryRelaunchTimer = undefined;
     }
+    this.installAbort?.abort();
     const inFlight = this.launchPromise;
     if (inFlight) {
       await inFlight.catch(() => {});
     }
+    this.failedDownload = undefined;
     if (this.scraperFactory) {
       this.scraperFactory.clearCache();
       this.scraperFactory = undefined;
@@ -377,6 +496,53 @@ export class OLXMCPServer {
   async connect(transport: any): Promise<void> {
     await this.server.connect(transport);
   }
+}
+
+class FirstPageError extends Error {}
+
+/**
+ * Launches Chromium and checks that it can open a page: inside another sandbox on macOS it
+ * launches, but dies on the first one. A browser that fails the check is closed.
+ */
+async function launchUsable(options: LaunchOptions): Promise<Browser> {
+  const browser = await chromium.launch(options);
+  if (!browser) return browser;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Chromium did not open a page within ${FIRST_PAGE_TIMEOUT_MS} ms`)),
+      FIRST_PAGE_TIMEOUT_MS
+    );
+  });
+  const openPage = browser
+    .newPage()
+    .then(page => page.close())
+    .catch(error => {
+      throw new FirstPageError(error instanceof Error ? error.message : String(error));
+    });
+  try {
+    await Promise.race([openPage, timeout]);
+    return browser;
+  } catch (error) {
+    // Not awaited, as a browser that hangs may not close either.
+    browser.close().catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Compact on purpose: the reader is a model, and indentation was over a quarter of a
+ * search result. Dates lose the ".000" that Date adds, as OLX times have no milliseconds.
+ */
+function serializeResult(data: unknown): string {
+  return JSON.stringify(data, function (this: Record<string, unknown>, key, value: unknown) {
+    return typeof value === 'string' && this[key] instanceof Date
+      ? value.replace('.000Z', 'Z')
+      : value;
+  });
 }
 
 /** Node 18-compatible AbortSignal combiner (AbortSignal.any requires Node 20.3+). */

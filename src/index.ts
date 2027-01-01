@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
-import { readFileSync } from 'fs';
+import { readFileSync, realpathSync } from 'fs';
 import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { OLXMCPServer } from './core/server.js';
+import { setImmediate } from 'node:timers';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'url';
 import {
   DEFAULT_HTTP_HOST,
   DEFAULT_HTTP_PORT,
@@ -12,7 +12,9 @@ import {
   isLoopbackHost,
   parseCliOptions,
 } from './cli/options.js';
-import { HEALTH_PATH, MCP_PATH, startHttpServer } from './transports/http.js';
+
+/** How long calls may still run after a stdio client has disconnected. */
+const MAX_DRAIN_MS = 2 * 60 * 1000;
 
 // Get version from package.json
 const __filename = fileURLToPath(import.meta.url);
@@ -29,6 +31,7 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
 
 // Handle --help flag
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  const { HEALTH_PATH, MCP_PATH } = await import('./transports/http.js');
   console.log(`
 OLX MCP Server v${version}
 A Model Context Protocol server for searching OLX listings across Europe.
@@ -77,6 +80,9 @@ async function main() {
     process.exit(1);
   }
 
+  // Loaded here, not statically, so --version/--help stay cheap and stdio never loads HTTP.
+  const { OLXMCPServer } = await import('./core/server.js');
+
   const server = new OLXMCPServer({
     name: 'olx-mcp-server',
     version: version,
@@ -122,11 +128,11 @@ async function main() {
   });
 
   try {
-    // Initialize the server (browser, scrapers, tools)
-    await server.initialize();
-    if (shuttingDown) return;
-
     if (options.transport === 'http') {
+      // Launch Chromium before listening, so a listening server is a ready one.
+      await server.initialize();
+      if (shuttingDown) return;
+
       if (!isLoopbackHost(options.host) && !options.authToken) {
         console.error(
           'WARNING: Binding HTTP MCP server to a non-loopback address without --auth-token (OLX_MCP_AUTH_TOKEN). Keep this endpoint on a private network.'
@@ -138,6 +144,7 @@ async function main() {
         );
       }
 
+      const { MCP_PATH, startHttpServer } = await import('./transports/http.js');
       const http = await startHttpServer(signal => server.createProtocolServer(signal), {
         host: options.host,
         port: options.port,
@@ -157,8 +164,20 @@ async function main() {
       const shownHost = address.includes(':') ? `[${address}]` : address;
       console.error(`OLX MCP Server listening on http://${shownHost}:${port}${MCP_PATH}`);
     } else {
-      // Create and connect STDIO transport
+      const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
+      // Chromium is launched by the first tool call that needs it, as a client may keep the
+      // server open for hours without one. A failed launch is reported by that call and
+      // tried again by the next.
       await server.connect(new StdioServerTransport());
+      // The client closing stdin ends the session. The SDK transport ignores EOF and Chromium
+      // keeps the event loop alive, so finish the running calls, flush them and exit.
+      process.stdin.once('end', () => {
+        setImmediate(async () => {
+          // Limited, as a call may be waiting for a browser download that takes far longer.
+          await Promise.race([server.idle(), sleep(MAX_DRAIN_MS)]);
+          setImmediate(() => process.stdout.write('', () => void shutdown(0)));
+        });
+      });
       console.error('OLX MCP Server started successfully'); // Log to stderr to avoid interfering with STDIO
     }
   } catch (error) {
@@ -168,10 +187,28 @@ async function main() {
   }
 }
 
-// Only run if this file is executed directly
-if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch(async error => {
+/** Start the server; exits the process if startup fails. */
+export function run(): Promise<void> {
+  return main().catch(error => {
     console.error('Server startup failed:', error);
     process.exit(1);
   });
+}
+
+/**
+ * True when `entry` (process.argv[1]) is the module at `moduleUrl`. The URL form is needed
+ * because import.meta.url is percent-encoded, and symlinks are resolved as Node's loader does.
+ */
+export function isEntryPoint(entry: string | undefined, moduleUrl: string): boolean {
+  if (!entry) return false;
+  try {
+    return pathToFileURL(realpathSync(entry)).href === moduleUrl;
+  } catch {
+    return false;
+  }
+}
+
+// Only run if this file is executed directly (the bin wrapper calls run() itself)
+if (isEntryPoint(process.argv[1], import.meta.url)) {
+  void run();
 }

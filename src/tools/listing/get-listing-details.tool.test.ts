@@ -120,7 +120,6 @@ describe('GetListingDetailsTool', () => {
         publishedAt: new Date('2023-01-15'),
         seller: {
           name: 'Trusted Seller',
-          verified: true,
           memberSince: new Date('2022-01-01'),
           phone: '+351 123 456 789',
         },
@@ -138,7 +137,6 @@ describe('GetListingDetailsTool', () => {
       assertIsSuccess(result);
       expect(result.data).toEqual(completeListing);
       expect(result.data.seller?.name).toBe('Trusted Seller');
-      expect(result.data.seller?.verified).toBe(true);
       expect(result.data.seller?.phone).toBe('+351 123 456 789');
     });
   });

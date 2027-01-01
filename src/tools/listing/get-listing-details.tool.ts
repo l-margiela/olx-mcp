@@ -10,7 +10,7 @@ export class GetListingDetailsTool extends BaseTool<GetListingDetailsArgs, Listi
   readonly name = 'getListingDetails';
   override readonly title = 'Get OLX Listing Details';
   readonly description =
-    'Get detailed information about a specific OLX listing from any supported domain (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua) including description, seller info, images, shipping availability, structured price, attributes, and listing dates';
+    'Get detailed information about a specific OLX listing: description, seller info, images, shipping availability, structured price, attributes, and listing dates';
   readonly inputSchema = GetListingDetailsArgsSchema;
 
   constructor(private readonly scraperFactory: OlxScraperFactory) {

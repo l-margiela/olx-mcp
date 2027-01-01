@@ -38,7 +38,7 @@ export class GetCategoryFiltersTool extends BaseTool<
   readonly name = 'getCategoryFilters';
   override readonly title = 'Get OLX Category Filters';
   readonly description =
-    'Discover category filter keys and allowed values for searchListings attributes on any supported OLX domain (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua)';
+    'Discover the filter keys and allowed values an OLX category accepts in searchListings attributes';
   readonly inputSchema = GetCategoryFiltersArgsSchema;
 
   protected async executeImpl(

@@ -61,7 +61,6 @@ export interface DomainSelectors {
     readonly seller: {
       readonly name: string;
       readonly phone: string;
-      readonly verified: string;
       readonly memberSince: string;
     };
     readonly category: string;
@@ -133,7 +132,6 @@ export interface Listing extends ListingMetadata {
 export interface SellerInfo {
   readonly name?: string | undefined;
   readonly phone?: string | undefined;
-  readonly verified?: boolean | undefined;
   readonly memberSince?: Date | undefined;
 }
 
@@ -172,22 +170,6 @@ export interface SearchFilters extends OlxSearchFilters {
 export interface ListingDetailsOptions {
   readonly includeImages?: boolean | undefined;
   readonly includeSellerInfo?: boolean | undefined;
-}
-
-export interface Category {
-  readonly id: CategoryId;
-  readonly name: string;
-  readonly slug: string;
-  readonly parentId?: CategoryId;
-  readonly subcategories?: Category[];
-}
-
-export interface Location {
-  readonly id: LocationId;
-  readonly name: string;
-  readonly slug: string;
-  readonly parentId?: LocationId;
-  readonly type: 'district' | 'municipality' | 'parish';
 }
 
 export interface SearchResult {

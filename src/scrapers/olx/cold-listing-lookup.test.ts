@@ -5,7 +5,11 @@ import {
   resetPlaywrightMocks,
   setupOLXScrapingMocks,
 } from '../../../tests/mocks/playwright.mock.js';
-import { assertIsError, assertIsSuccess } from '../../../tests/utils/test-helpers.js';
+import {
+  assertIsError,
+  assertIsSuccess,
+  withSimulatedTime,
+} from '../../../tests/utils/test-helpers.js';
 import { OLX_DOMAINS, type ListingId, type OlxDomain } from '../../core/types.js';
 import type { BaseOlxScraper } from './base-olx.scraper.js';
 import { getDomainConfig } from './domain-config.js';
@@ -63,11 +67,12 @@ describe('getListingDetails without a prior search', () => {
     const first = await scraper.getListingDetails(listingId);
     assertIsSuccess(first);
     expect(first.data).toMatchObject({ id: listingId, url: canonical });
-    expect(visited()).toEqual([placeholder, canonical]);
+    // The lookup lands on the listing itself, so it is not loaded a second time.
+    expect(visited()).toEqual([placeholder]);
 
     const second = await scraper.getListingDetails(listingId);
     assertIsSuccess(second);
-    expect(visited()).toEqual([placeholder, canonical, canonical]);
+    expect(visited()).toEqual([placeholder, canonical]);
   });
 
   it.each(OLX_DOMAINS)('keeps the %s detail prefix consistent with its path pattern', domain => {
@@ -97,6 +102,7 @@ describe('getListingDetails without a prior search', () => {
   it('reports a listing page that fails to load instead of an empty listing', async () => {
     const canonical = 'https://www.olx.pt/d/anuncio/bike-IDXyz123.html';
     serve({ [ptPlaceholder]: { url: canonical }, [canonical]: { status: 410 } });
+    assertIsSuccess(await scraper.getListingDetails(listingId));
 
     const result = await scraper.getListingDetails(listingId);
     assertIsError(result);
@@ -109,13 +115,17 @@ describe('getListingDetails without a prior search', () => {
     const routes: Parameters<typeof serve>[0] = { [ptPlaceholder]: { status: 502 } };
     serve(routes);
 
-    const pending = scraper.getListingDetails(listingId);
-    await vi.waitFor(() => expect(visited()).toEqual([ptPlaceholder]));
-    routes[ptPlaceholder] = { url: canonical };
-
-    const result = await pending;
+    const result = await withSimulatedTime(async () => {
+      const pending = scraper.getListingDetails(listingId);
+      // The first attempt fails before the backoff timer is due, which is when OLX recovers.
+      setTimeout(() => {
+        expect(visited()).toEqual([ptPlaceholder]);
+        routes[ptPlaceholder] = { url: canonical };
+      }, 500);
+      return pending;
+    });
     assertIsSuccess(result);
-    expect(visited()).toEqual([ptPlaceholder, ptPlaceholder, canonical]);
+    expect(visited()).toEqual([ptPlaceholder, ptPlaceholder]);
   });
 
   it('reports a cancellation during the lookup', async () => {
@@ -154,5 +164,157 @@ describe('getListingDetails without a prior search', () => {
     const result = await scraper.getListingDetails('..-Xyz_123' as ListingId);
     assertIsError(result);
     expect(new Set(visited())).toEqual(new Set(['https://www.olx.pt/ads/q-..-Xyz_123/']));
+  });
+
+  it('reports a missing listing at once when OLX answered both lookups', async () => {
+    serve({ [ptPlaceholder]: { url: 'https://www.standvirtual.com/carros/' } });
+    mockPage.$$eval.mockResolvedValue('');
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsError(result);
+    expect(result.error.message).toContain('Listing with ID Xyz123 not found');
+    expect(visited()).toEqual([ptPlaceholder, ptSearch]);
+  });
+
+  it('does not retry an id search that OLX refuses', async () => {
+    serve({ [ptPlaceholder]: new Error('net::ERR_CONNECTION_RESET'), [ptSearch]: { status: 403 } });
+
+    const result = await scraper.getListingDetails(listingId);
+    assertIsError(result);
+    expect(result.error.message).toContain(refused(403));
+    expect(visited()).toEqual([ptPlaceholder, ptSearch]);
+  });
+
+  describe('fields that scripts add after the page loads', () => {
+    let goIdle: () => void;
+
+    beforeEach(() => {
+      serve({});
+      const idle = new Promise<void>(resolve => {
+        goIdle = resolve;
+      });
+      Object.assign(mockPage, { waitForLoadState: vi.fn(() => idle) });
+    });
+
+    /** Makes `selector` read as absent until the returned function is called. */
+    const withhold = (selector: string) => {
+      let absent = true;
+      const evaluate = mockPage.$eval.getMockImplementation()!;
+      mockPage.$eval.mockImplementation((...args) =>
+        absent && args[0] === selector ? Promise.resolve('') : evaluate(...args)
+      );
+      return () => {
+        absent = false;
+      };
+    };
+
+    const track = (pending: Promise<unknown>) => {
+      const state = { settled: false };
+      void pending.then(() => {
+        state.settled = true;
+      });
+      return state;
+    };
+    const pause = () => new Promise(resolve => setTimeout(resolve, 250));
+
+    it('returns without waiting for an idle network once every field is there', async () => {
+      const result = await scraper.getListingDetails(listingId);
+      assertIsSuccess(result);
+      expect(result.data).toMatchObject({
+        location: 'Lisboa, Região de Lisboa',
+        seller: { name: 'John Seller' },
+      });
+    });
+
+    it.each([
+      ['address', '[data-testid="map-aside-section"]'],
+      ['seller name', '[data-testid="user-profile-user-name"]'],
+    ])('waits for the %s', async (_field, selector) => {
+      const reveal = withhold(selector);
+      const pending = scraper.getListingDetails(listingId);
+      const state = track(pending);
+      await pause();
+      expect(state.settled).toBe(false);
+
+      reveal();
+      const result = await pending;
+      assertIsSuccess(result);
+      expect(result.data).toMatchObject({
+        location: 'Lisboa, Região de Lisboa',
+        seller: { name: 'John Seller' },
+      });
+    });
+
+    it('settles for what is there once the network is idle', async () => {
+      withhold('[data-testid="user-profile-user-name"]');
+      const pending = scraper.getListingDetails(listingId);
+      const state = track(pending);
+      await pause();
+      expect(state.settled).toBe(false);
+
+      goIdle();
+      const result = await pending;
+      assertIsSuccess(result);
+      expect(result.data.location).toBe('Lisboa, Região de Lisboa');
+      expect(result.data).not.toHaveProperty('seller');
+    });
+
+    it('settles for what is there when the network never goes idle', async () => {
+      withhold('[data-testid="user-profile-user-name"]');
+      const timeout = Object.assign(new Error('Timeout 30000ms exceeded.'), {
+        name: 'TimeoutError',
+      });
+      Object.assign(mockPage, { waitForLoadState: vi.fn().mockRejectedValue(timeout) });
+
+      const result = await scraper.getListingDetails(listingId);
+      assertIsSuccess(result);
+      expect(result.data.location).toBe('Lisboa, Região de Lisboa');
+      expect(result.data).not.toHaveProperty('seller');
+    });
+
+    it('fails instead of returning an empty listing when the page dies', async () => {
+      mockPage.$eval.mockRejectedValue(new Error('Target crashed'));
+      Object.assign(mockPage, {
+        waitForLoadState: vi.fn().mockRejectedValue(new Error('Target crashed')),
+      });
+
+      const result = await withSimulatedTime(() => scraper.getListingDetails(listingId));
+      assertIsError(result);
+      expect(result.error.message).toContain('Target crashed');
+    });
+
+    it('does not wait for a part the caller left out', async () => {
+      withhold('[data-testid="user-profile-user-name"]');
+      const result = await scraper.getListingDetails(listingId, undefined, {
+        includeSellerInfo: false,
+      });
+      assertIsSuccess(result);
+      expect(result.data.seller).toBeUndefined();
+    });
+  });
+});
+
+describe('search page errors', () => {
+  const search = (status: number) => {
+    resetPlaywrightMocks();
+    const factory = new OlxScraperFactory(createPlaywrightMocks().browser);
+    const { mockPage } = setupOLXScrapingMocks();
+    mockPage.$$eval.mockResolvedValue([]);
+    mockPage.$eval.mockResolvedValue(0);
+    mockPage.goto.mockResolvedValue({
+      status: () => status,
+      text: () => Promise.resolve(''),
+    } as unknown as Response);
+    return { mockPage, result: factory.getScraper('olx.ua').scrape({ query: 'bike' }) };
+  };
+
+  it.each([403, 429])('reports HTTP %i instead of zero results, without retrying', async status => {
+    const { mockPage, result } = search(status);
+    const settled = await result;
+    assertIsError(settled);
+    expect(settled.error.message).toContain(
+      `olx.ua refused the request for search results (HTTP ${status})`
+    );
+    expect(mockPage.goto).toHaveBeenCalledTimes(1);
   });
 });

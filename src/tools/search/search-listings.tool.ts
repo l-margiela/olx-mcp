@@ -10,7 +10,7 @@ export class SearchListingsTool extends BaseTool<SearchListingsArgs, SearchResul
   readonly name = 'searchListings';
   override readonly title = 'Search OLX Listings';
   readonly description =
-    'Search for listings on OLX domains (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua) by query, category, location, price, shipping, photos, condition, seller type, radius, posting age, negotiability, promotion, or category attributes. Note: OLX pins promoted listings ahead of organic results even with sortBy — combine sortBy with excludePromoted: true for strict ordering.';
+    'Search for listings on OLX domains (olx.pt, olx.pl, olx.bg, olx.ro, olx.ua) by query, category, location, price and other filters';
   readonly inputSchema = SearchListingsArgsSchema;
 
   constructor(private readonly scraperFactory: OlxScraperFactory) {
